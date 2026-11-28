@@ -19,6 +19,8 @@ import {
     toolAccessKind
 } from "./scanner.ts";
 import type {PathEntry, SensitiveConfig, SensitiveHit} from "./scanner.ts";
+import {PATH_RULE} from "./scanner.ts";
+import {buildEnvSnapshot, buildGateLayers, sanitizeArgsForAudit} from "./approval-audit.ts";
 import {createLearnService, isLearnable, type PolicyInput} from "./learn.ts";
 import {createLlmTidyService} from "./llm-tidy.ts";
 import {createTidyBridge} from "./llm-bridge.ts";
@@ -740,9 +742,12 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             // 方向锁：abs-path 形态/硬路径特征不可学、不豁免（isLearnable）。
             const learnedExempt = entry.shapeSig !== void 0 && isLearnable(entry.shapeSig, entry.path) && learnService.isExempt(entry.shapeSig);
             if (escaped && !outsideReadsPass && !alwaysAllows(entry.path, session) && !learnedExempt) {
+                // T47：realpath 复核是独立判定分支，`rule` 必须跟着改 —— 否则一行
+                // 记录会把"词法看着在工作区内、实际经符号链接逃逸"记成 `outside-absolute`。
                 outside.push(entry.outside === true ? entry : {
                     ...entry,
                     outside: true,
+                    rule: PATH_RULE.symlink,
                     reason: `${entry.what ?? "path"} resolves outside the workspace through a symlink: \`${entry.path}\``
                 });
             }
@@ -801,7 +806,43 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                 dir: directoryOf(path)
             };
             const sensitivePass = !entrySensitive || readVolatile(config.autoApproveSensitive) === true;
-            if (sensitivePass && learnService.shouldAutoApprove(policyInput)) {
+            const autoApproved = sensitivePass && learnService.shouldAutoApprove(policyInput);
+            // T47：本目标的分支词汇与解析数据源（取组内首个带标注的条目 ——
+            // 同组共享一次裁决，分支信息必须与卡片上的 reason 同源）。
+            // `hitRule` 必须与 `hitReason` **同一维度**：敏感命中记 `sensitive-name`，
+            // 否则取 outside 那一支的真实分支词汇 —— 混着记会让一行数据自相矛盾。
+            const auditRule = entrySensitive
+                ? PATH_RULE.sensitive
+                : group.map((entry) => entry.rule ?? "").find((rule) => rule !== "") ?? "";
+            const auditSource = group.map((entry) => entry.scanSource ?? "").find((source) => source !== "") ?? (genericScan ? "generic" : "");
+            // T47：审计列在本目标裁决**之前**算好（auto-approved 与弹窗两条路径
+            // 共用同一份输入快照），且每个字段独立兜底 —— 审计是附带产物，
+            // 任何构造异常都不许影响门禁。
+            const auditArgs = sanitizeArgsForAudit(args);
+            const auditRoot = root;
+            const auditDialect = typeof args.command === "string" ? (exec.name === "pwsh" ? "pwsh" : exec.name === "bash" ? "bash" : "") : "";
+            const auditGateLayers = buildGateLayers({
+                scope,
+                enabled: true,
+                genericScan,
+                realpathCheck: recheckRealpath,
+                whitelisted: alwaysAllows(path, session),
+                outsideReadsPass,
+                learnedExempt: group.some((entry) => entry.shapeSig !== void 0 && isLearnable(entry.shapeSig, entry.path) && learnService.isExempt(entry.shapeSig)),
+                autoApprove: autoApproved,
+                sensitive: entrySensitive,
+                autoApproveSensitive: readVolatile(config.autoApproveSensitive) === true
+            });
+            const auditEnv = buildEnvSnapshot({
+                config: {
+                    scanAllTools: readVolatile(config.scanAllTools) === true,
+                    realpathCheck: recheckRealpath,
+                    learnFromDecisions: readVolatile(config.learnFromDecisions) === true,
+                    autoApproveFromHistory: readVolatile(config.autoApproveFromHistory) === true,
+                    autoApproveSensitive: readVolatile(config.autoApproveSensitive) === true
+                }
+            });
+            if (autoApproved) {
                 try {
                     // 审计照记（hit_events 事件 + approval_events verdict=
                     // 'auto-approved'），但绝不进训练样本（防自我强化；
@@ -819,7 +860,19 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                         verdict: "auto-approved",
                         channel: "auto",
                         ms: Date.now() - gateStartedAt,
-                        sessionId: session?.id ?? ""
+                        sessionId: session?.id ?? "",
+                        token: path,
+                        shapeSig: group[0]?.shapeSig ?? "",
+                        hitReason: entrySensitive ? "sensitive" : "outside",
+                        hitRule: auditRule,
+                        scanSource: auditSource,
+                        gateLayers: auditGateLayers,
+                        toolArgs: auditArgs,
+                        root: auditRoot,
+                        dialect: auditDialect,
+                        envSnapshot: auditEnv,
+                        denyCause: "",
+                        code: ""
                     });
                 } catch (error) {
                     console.warn("[workspace-only] learn record failed (gate unaffected)", error);
@@ -854,6 +907,10 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                     // T39 L2 记账：审批意图分层统计（auto-approved 与超时类
                     // 不进样本、user-deny 即回撤，见 learn.ts 的 recordPolicy）。
                     learnService.recordPolicy(policyInput, verdictKey);
+                    // T47：拒绝时的 cause/code 与 agent 看到的完全同源（`denyCause`
+                    // 优先、回退 user-denied），放行时两者为空串 —— 只看一行记录
+                    // 就能分辨"用户拒"与"超时/无渠道"，无需会话日志。
+                    const auditCause = verdict.choice === CHOICE.deny ? verdict.denyCause ?? "user-denied" : "";
                     learnService.recordApproval({
                         at: gateStartedAt,
                         tool: exec.name,
@@ -866,7 +923,19 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                         verdict: verdictKey,
                         channel: verdict.channel,
                         ms: Date.now() - gateStartedAt,
-                        sessionId: session?.id ?? ""
+                        sessionId: session?.id ?? "",
+                        token: path,
+                        shapeSig: group[0]?.shapeSig ?? "",
+                        hitReason: entrySensitive ? "sensitive" : "outside",
+                        hitRule: auditRule,
+                        scanSource: auditSource,
+                        gateLayers: auditGateLayers,
+                        toolArgs: auditArgs,
+                        root: auditRoot,
+                        dialect: auditDialect,
+                        envSnapshot: auditEnv,
+                        denyCause: auditCause,
+                        code: auditCause === "" ? "" : `workspace-only/${auditCause}`
                     });
                 } catch (error) {
                     console.warn("[workspace-only] learn record failed (gate unaffected)", error);

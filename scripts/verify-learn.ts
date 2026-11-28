@@ -8,6 +8,7 @@
 import {mkdtempSync, readFileSync, writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
+import {DatabaseSync} from "node:sqlite";
 import {fileURLToPath} from "node:url";
 import {Migrator} from "@wuyuchentr/database-migration-tool";
 import {createLearnService, decidesExemption, shapeSignature, verdictClass} from "../src/host/learn.ts";
@@ -125,6 +126,31 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("approval search by dir", service.db.searchApprovals("/etc", 10).length === 3);
     check("approval fields preserved", all.some((item) => item.verdict === "timeout" && item.ms === 120000 && item.channel === "none"));
     check("approval id is uuidv7", all.every((item) => UUIDV7_PATTERN.test(item.id)), JSON.stringify(all.map((item) => item.id)));
+    // --- T47：一行自证 —— 诊断列落库、读回、空串统一为 NULL、旧行兼容 ---
+    service.db.recordApproval({
+        ...base,
+        verdict: "once",
+        token: "/c",
+        shapeSig: "pwsh|cmd|arg|abs-path|none",
+        hitReason: "outside",
+        hitRule: "outside-absolute",
+        scanSource: "ast",
+        gateLayers: "{\"scope\":\"ask\"}",
+        toolArgs: "{\"command\":\"cmd /c \\\"mvnw.cmd -o test\\\"\"}",
+        root: "C:\\\\Code\\\\internal\\\\business-platform-server-wt1",
+        dialect: "pwsh",
+        envSnapshot: "{\"ruleset\":\"t47\"}",
+        denyCause: "timeout",
+        code: "workspace-only/timeout"
+    });
+    const diagnosed = service.db.searchApprovals("cat", 20).filter((item) => item.token === "/c");
+    check("approval diagnostics recorded (T47)", diagnosed.length === 1, JSON.stringify(diagnosed));
+    const diag = diagnosed[0];
+    check("approval diagnostics readable (T47)",
+        diag !== void 0 && diag.shapeSig === "pwsh|cmd|arg|abs-path|none" && diag.hitRule === "outside-absolute" && diag.scanSource === "ast"
+        && (diag.root ?? "").endsWith("business-platform-server-wt1") && diag.dialect === "pwsh" && diag.code === "workspace-only/timeout"
+        && diag.envSnapshot === "{\"ruleset\":\"t47\"}" && diag.gateLayers === "{\"scope\":\"ask\"}" && (diag.toolArgs ?? "").includes("mvnw.cmd"));
+    check("approval diagnostics absent on legacy rows read as empty (T47)", all.every((item) => item.token === "" && item.root === "" && item.hitRule === "" && item.code === ""), JSON.stringify(all.map((item) => [item.token, item.root])));
     service.close();
 }
 
@@ -144,7 +170,38 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migrator.connect();
     const status = await migrator.status();
     await migrator.disconnect();
-    check("migration history recorded in _migrations", status.length === 4 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name", JSON.stringify(status));
+    check("migration history recorded in _migrations", status.length === 5 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics", JSON.stringify(status));
+}
+
+// --- T47：0005 迁移**可回滚**（down 真的把 12 列删掉，up 又能加回来） ---
+{
+    const dbPath = join(dir, "learn-rollback.sqlite3");
+    const service = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
+    await service.ready;
+    service.close();
+    const columns = (): string[] => {
+        const db = new DatabaseSync(dbPath, {readOnly: true});
+        try {
+            return (db.prepare("PRAGMA table_info(approval_events)").all() as Array<{name: string}>).map((row) => row.name);
+        } finally {
+            db.close();
+        }
+    };
+    const DIAG = ["token", "shape_sig", "hit_reason", "hit_rule", "scan_source", "gate_layers", "tool_args", "root", "dialect", "env_snapshot", "deny_cause", "code"];
+    const after = columns();
+    check("0005 adds all 12 diagnostic columns (T47)", DIAG.every((name) => after.includes(name)), JSON.stringify(after));
+    const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
+    await migrator.connect();
+    const rolled = await migrator.down({step: 1});
+    await migrator.disconnect();
+    const rolledColumns = columns();
+    check("0005 down removes every diagnostic column (T47)", rolled === 1 && DIAG.every((name) => !rolledColumns.includes(name)), JSON.stringify(rolledColumns));
+    check("0005 down keeps the decision columns (T47)", ["id", "verdict", "channel", "ms", "command_name"].every((name) => rolledColumns.includes(name)), JSON.stringify(rolledColumns));
+    const migratorUp = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
+    await migratorUp.connect();
+    await migratorUp.up();
+    await migratorUp.disconnect();
+    check("0005 re-applies after a rollback (T47)", DIAG.every((name) => columns().includes(name)), JSON.stringify(columns()));
 }
 
 // --- 五段签名：新旧异键隔离 + 方向锁（abs-path/硬路径不可学）+ 逐签名归纳 ---
