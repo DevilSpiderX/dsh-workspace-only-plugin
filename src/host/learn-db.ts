@@ -90,6 +90,45 @@ export interface ApprovalEvent {
     /** 从触发到裁决的毫秒数。 */
     readonly ms: number;
     readonly sessionId: string;
+    // ---------- T47 判定诊断列（旧行为空串；"一行自证误判"的底座） ----------
+    /**
+     * 被判定文本（扫描器 `PathEntry.path`，家目录写法已展开）。`dir` 是它
+     * 归一出的**目录**，`token` 才是"判的到底是哪个词"——T46 的 `/c` 只能
+     * 靠这一列看出来。
+     */
+    readonly token?: string | undefined;
+    /** 五段形态签名 `工具|命令|角色|形态|引号`，与 `hit_events.shape_sig`、
+     *  `learned_exemptions.shape` 跨表同口径（无需 join 即可对照学习结论）。 */
+    readonly shapeSig?: string | undefined;
+    /** `outside` / `sensitive`（与 `hit_events.hit_reason` 同词汇）。 */
+    readonly hitReason?: string | undefined;
+    /**
+     * **稳定分支词汇**（判定落在哪个 `if`）：`outside-absolute` /
+     * `outside-escape` / `outside-home` / `outside-relative` / `outside-symlink` /
+     * `outside-pattern` / `outside-generic` / `sensitive-name`（词汇表见
+     * `scanner.ts` 的 `PATH_RULE`）。更早的短路分支不弹窗、不记本表：
+     * `deny-rule` / `no-agent` 只体现在 `code` 列（`workspace-only/deny-rule`）。
+     */
+    readonly hitRule?: string | undefined;
+    /** 判定数据源：`ast`（tree-sitter）/ `lexical`（词法回落）/ `tool-arg` /
+     *  `search-pattern` / `generic`。 */
+    readonly scanSource?: string | undefined;
+    /** 判定时的**前置层快照** JSON（档位/白名单/L1/L2/敏感豁免/realpath/泛化）。 */
+    readonly gateLayers?: string | undefined;
+    /** 净化后的工具参数 JSON（内容类键省略为 `<omitted: N chars>`，≤4096）。 */
+    readonly toolArgs?: string | undefined;
+    /** 会话工作区根（`session.header.cwd`）——`lexicallyWithin` 的判定基准，
+     *  没有它就无法离线重算。 */
+    readonly root?: string | undefined;
+    /** shell 方言：`bash` / `pwsh` / 空串（非 shell 工具）。 */
+    readonly dialect?: string | undefined;
+    /** 环境与版本快照 JSON：插件版本、扫描器规则集、node/platform/arch、
+     *  语法层状态、关键 Config 开关。 */
+    readonly envSnapshot?: string | undefined;
+    /** `verdict.denyCause` 原值（`user-denied`/`timeout`/…；放行时为空串）。 */
+    readonly denyCause?: string | undefined;
+    /** 平台侧 `info.code`（`workspace-only/<cause>`；放行时为空串）。 */
+    readonly code?: string | undefined;
 }
 
 /**
@@ -192,7 +231,20 @@ const approvalEvents = sqliteTable("approval_events", {
     verdict: text("verdict").notNull(),
     channel: text("channel").notNull(),
     ms: integer("ms").notNull(),
-    sessionId: text("session_id")
+    sessionId: text("session_id"),
+    // T47 判定诊断列（全部可空：老行为 NULL = 合法历史，读取侧 `?? ""`）。
+    token: text("token"),
+    shapeSig: text("shape_sig"),
+    hitReason: text("hit_reason"),
+    hitRule: text("hit_rule"),
+    scanSource: text("scan_source"),
+    gateLayers: text("gate_layers"),
+    toolArgs: text("tool_args"),
+    root: text("root"),
+    dialect: text("dialect"),
+    envSnapshot: text("env_snapshot"),
+    denyCause: text("deny_cause"),
+    code: text("code")
 });
 
 /** 审批意图策略表（T39 L2，Drizzle schema；feature_key 是 upsert 业务唯一键）。 */
@@ -414,7 +466,20 @@ export async function openLearnDb(path: string): Promise<LearnDb> {
                     verdict: event.verdict,
                     channel: event.channel,
                     ms: event.ms,
-                    sessionId: event.sessionId
+                    sessionId: event.sessionId,
+                    // T47 诊断列：空串统一写 NULL（老行形态一致，读取侧 `?? ""`）。
+                    token: (event.token ?? "").slice(0, 512) || null,
+                    shapeSig: (event.shapeSig ?? "").slice(0, 256) || null,
+                    hitReason: (event.hitReason ?? "").slice(0, 32) || null,
+                    hitRule: (event.hitRule ?? "").slice(0, 64) || null,
+                    scanSource: (event.scanSource ?? "").slice(0, 32) || null,
+                    gateLayers: (event.gateLayers ?? "").slice(0, 2048) || null,
+                    toolArgs: (event.toolArgs ?? "").slice(0, 4096) || null,
+                    root: (event.root ?? "").slice(0, 1024) || null,
+                    dialect: (event.dialect ?? "").slice(0, 16) || null,
+                    envSnapshot: (event.envSnapshot ?? "").slice(0, 2048) || null,
+                    denyCause: (event.denyCause ?? "").slice(0, 64) || null,
+                    code: (event.code ?? "").slice(0, 128) || null
                 }).run();
             } catch {
                 // 单行写失败只丢这一条事件。
@@ -515,7 +580,20 @@ export async function openLearnDb(path: string): Promise<LearnDb> {
                         verdict: row.verdict,
                         channel: row.channel,
                         ms: row.ms,
-                        sessionId: row.sessionId ?? ""
+                        sessionId: row.sessionId ?? "",
+                        // T47：诊断列只读取、不进模糊搜索面（查询契约不变）。
+                        token: row.token ?? "",
+                        shapeSig: row.shapeSig ?? "",
+                        hitReason: row.hitReason ?? "",
+                        hitRule: row.hitRule ?? "",
+                        scanSource: row.scanSource ?? "",
+                        gateLayers: row.gateLayers ?? "",
+                        toolArgs: row.toolArgs ?? "",
+                        root: row.root ?? "",
+                        dialect: row.dialect ?? "",
+                        envSnapshot: row.envSnapshot ?? "",
+                        denyCause: row.denyCause ?? "",
+                        code: row.code ?? ""
                     }));
             } catch {
                 return [];
