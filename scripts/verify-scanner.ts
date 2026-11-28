@@ -16,8 +16,10 @@ import {
     isPlatformTempTarget,
     isRegexOrCommentSlash,
     lexicallyWithin,
+    PATH_RULE,
     pathReason,
     sameLocation,
+    scanTargets,
     sensitiveMatch,
     shellEntries,
     shellReason,
@@ -597,6 +599,33 @@ for (const [name, expected] of [["read", "read"], ["read_image", "read"], ["glob
     const uncStill = shellEntries("type '\\\\server\\share\\x'", winRoot, "pwsh").some((item) => item.outside === true);
     if (uncStill) pass += 1;
     console.log(`${uncStill ? "PASS" : "FAIL"}  hard UNC still flagged`);
+}
+
+// --- T47：判定分支词汇（rule）与数据源（scanSource）逐条可查 ---
+{
+    const cases: [string, string, string, string][] = [
+        ["pwsh", "type C:\\Windows\\win.ini", "C:\\Windows\\win.ini", PATH_RULE.absolute],
+        ["pwsh", "cat ../outside/x", "../outside/x", PATH_RULE.escape],
+        ["pwsh", "cat ~/secret", "secret", PATH_RULE.home],
+        ["pwsh", "cmd /c \"mvnw.cmd -o test\"", "/c", ""]
+    ];
+    for (const [dialect, command, token, rule] of cases) {
+        total += 1;
+        const entries = shellEntries(command, winRoot, dialect as ShellDialect);
+        const hit = entries.find((entry) => entry.path === token || entry.path.endsWith(token));
+        const ok = rule === "" ? hit === void 0 : hit !== void 0 && hit.rule === rule;
+        if (ok) pass += 1;
+        console.log(`${ok ? "PASS" : "FAIL"}  path rule ${rule === "" ? "(none: command switch)" : rule} => ${JSON.stringify(entries.map((entry) => [entry.path, entry.rule, entry.scanSource]))}`);
+    }
+    total += 1;
+    const searchRule = scanTargets({name: "grep", arguments: {pattern: "/etc/passwd", path: winRoot}}, winRoot)
+        .find((entry) => entry.rule === PATH_RULE.pattern);
+    if (searchRule !== void 0 && searchRule.scanSource === "search-pattern") pass += 1;
+    console.log(`${searchRule === void 0 ? "FAIL" : "PASS"}  search pattern rule => ${JSON.stringify(searchRule)}`);
+    total += 1;
+    const genericRule = genericTargets({name: "mcp__unknown__tool", arguments: {target: "C:\\Windows\\win.ini"}}, winRoot)[0];
+    if (genericRule !== void 0 && genericRule.rule === PATH_RULE.absolute && genericRule.scanSource === "generic") pass += 1;
+    console.log(`${genericRule === void 0 ? "FAIL" : "PASS"}  generic rule => ${JSON.stringify(genericRule)}`);
 }
 console.log(`${pass}/${total} passed`);
 if (pass !== total) process.exitCode = 1;

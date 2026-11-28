@@ -1,6 +1,6 @@
 import {homedir, tmpdir} from "node:os";
 import {join, posix, win32} from "node:path";
-import {classifyShape, hasHardPathShape, isRegexShapedText, parseShellWords, shapeSignature} from "./shell-syntax.ts";
+import {classifyShape, hasHardPathShape, isRegexShapedText, parseShellWordsWithOrigin, shapeSignature} from "./shell-syntax.ts";
 import type {ShellDialect} from "./shell-syntax.ts";
 
 /**
@@ -26,7 +26,46 @@ export interface PathEntry {
     readonly reason?: string;
     /** 学习层形态签名（仅 shell 词条目携带，见 `shell-syntax.ts` 的 `shapeSignature`）。 */
     readonly shapeSig?: string | undefined;
+    /**
+     * 命中分支的**稳定词汇**（T47）：判定落在哪个 `if` 上。用于审批事件
+     * 「一行自证误判」——中文 `reason` 会被改写、措辞不承载分支信息。
+     * 只标注、不改判定：所有分支的返回值与之前完全一致。
+     */
+    readonly rule?: string | undefined;
+    /** 判定数据源（T47）：`ast` / `lexical` / `tool-arg` / `search-pattern` / `generic`。 */
+    readonly scanSource?: string | undefined;
 }
+
+/**
+ * 扫描器规则集版本（T47）：**判定逻辑发生任何语义变更都必须 bump**。
+ * 审批事件把它写进 `env_snapshot`，回放时才能判断「这条记录是旧逻辑判的」——
+ * 没有它，修复后用新逻辑重算旧记录会得出错误的"当时本应放行"结论。
+ */
+export const SCANNER_RULESET = "t47";
+
+/**
+ * 路径命中分支的稳定词汇（T47，进 `approval_events.hit_rule`）。
+ * 命名即判据：`outside-*` 是工作区外维度，`sensitive-*` 是敏感文件名维度，
+ * `deny-*`/`no-agent` 是门禁更早的短路分支（见 `index.ts`）。
+ */
+export const PATH_RULE = Object.freeze({
+    /** token 以 `/`、盘符或 UNC 开头 —— 绝对路径。 */
+    absolute: "outside-absolute",
+    /** `..` 逃逸。 */
+    escape: "outside-escape",
+    /** 家目录写法（`~`、`$HOME`、`%USERPROFILE%`）。 */
+    home: "outside-home",
+    /** 相对路径解析后落在工作区外（`pathEntry` 的兜底分支）。 */
+    relative: "outside-relative",
+    /** realpath 复核发现符号链接逃逸。 */
+    symlink: "outside-symlink",
+    /** search 工具的 pattern 参数被判为绝对/逃逸。 */
+    pattern: "outside-pattern",
+    /** 泛化扫描（`scanAllTools`）命中。 */
+    generic: "outside-generic",
+    /** 敏感文件名命中。 */
+    sensitive: "sensitive-name"
+} as const);
 
 /** 一次工具调用的词法输入面（`arguments` 是未校验的 JSON 值，窄化在扫描器内部完成）。 */
 export interface ToolCall {
@@ -290,7 +329,9 @@ function pathEntry(value: unknown, root: string, what: string): PathEntry | unde
         return {
             path: expanded,
             what,
-            outside, ...outside ? {reason: `${what} references the user home: \`${value}\``} : {}
+            outside,
+            rule: PATH_RULE.home,
+            scanSource: "tool-arg", ...outside ? {reason: `${what} references the user home: \`${value}\``} : {}
         };
     }
     // 无法解析的家目录写法（或 `~user`）：fail-safe，按外部判定。
@@ -298,10 +339,22 @@ function pathEntry(value: unknown, root: string, what: string): PathEntry | unde
         path: value,
         what,
         outside: true,
+        rule: PATH_RULE.home,
+        scanSource: "tool-arg",
         reason: `${what} references the user home: \`${value}\``
     };
     const outside = !lexicallyWithin(value, root);
-    return {path: value, what, outside, ...outside ? {reason: `${what} is outside the workspace: \`${value}\``} : {}};
+    // T47：分支词汇按 token 形态给（绝对 > 逃逸 > 相对解析外）。
+    const rule = isAbsoluteToken(value) ? PATH_RULE.absolute
+        : isEscapeToken(value) ? PATH_RULE.escape
+            : PATH_RULE.relative;
+    return {
+        path: value,
+        what,
+        outside,
+        rule,
+        scanSource: "tool-arg", ...outside ? {reason: `${what} is outside the workspace: \`${value}\``} : {}
+    };
 }
 
 /**
@@ -326,7 +379,9 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
     if (typeof command !== "string" || command === "") return found;
     // 任务 T3：不做整条命令的 `$HOME` 拒绝 —— 家目录写法按词展开并按真实
     // 路径判定。单引号整词是字面字符串（`echo '$HOME'` 打印文本，不引用路径）。
-    for (const word of parseShellWords(command, dialect)) {
+    // T47：同时拿到数据源（`ast`/`lexical`），逐条目带进 `scanSource`。
+    const {words, origin} = parseShellWordsWithOrigin(command, dialect);
+    for (const word of words) {
         if (word.role === "comment") continue;
         // 任务 T46：Windows 原生命令的斜杠开关（`cmd /c`、`cmd /k`、`findstr /R`）
         // 是命令参数、不是路径 —— 不产生路径条目，因而不进 outside/敏感/学习记账。
@@ -364,6 +419,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                         path: expanded,
                         what: "command",
                         shapeSig: entrySig,
+                        rule: PATH_RULE.home,
+                        scanSource: origin,
                         outside, ...outside ? {reason: `command references the user home: \`${word.raw}\``} : {}
                     });
                     if (outside) return found;
@@ -377,6 +434,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                     path: t,
                     what: "command",
                     shapeSig: entrySig,
+                    rule: PATH_RULE.home,
+                    scanSource: origin,
                     outside: true,
                     reason: `command references the user home: \`${word.raw}\``
                 });
@@ -391,6 +450,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                     path: t,
                     what: "command",
                     shapeSig: entrySig,
+                    rule: PATH_RULE.absolute,
+                    scanSource: origin,
                     outside, ...outside ? {reason: `command references a path outside the workspace: \`${word.raw}\``} : {}
                 });
                 continue;
@@ -401,6 +462,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                     path: t,
                     what: "command",
                     shapeSig: entrySig,
+                    rule: PATH_RULE.escape,
+                    scanSource: origin,
                     outside, ...outside ? {reason: `command escapes the workspace: \`${word.raw}\``} : {}
                 });
             }
@@ -428,6 +491,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                         path: expandedPath,
                         what: "command",
                         shapeSig: innerSig,
+                        rule: PATH_RULE.home,
+                        scanSource: origin,
                         outside, ...outside ? {reason: `command references the user home: \`${path}\``} : {}
                     });
                     continue;
@@ -437,6 +502,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                         path,
                         what: "command",
                         shapeSig: innerSig,
+                        rule: PATH_RULE.home,
+                        scanSource: origin,
                         outside: true,
                         reason: `command references the user home: \`${path}\``
                     });
@@ -447,6 +514,8 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                     path,
                     what: "command",
                     shapeSig: innerSig,
+                    rule: isAbsoluteToken(path) ? PATH_RULE.absolute : isEscapeToken(path) ? PATH_RULE.escape : PATH_RULE.relative,
+                    scanSource: origin,
                     outside, ...outside ? {reason: `command references a path outside the workspace: \`${path}\``} : {}
                 });
             }
@@ -496,6 +565,8 @@ export function scanTargets(exec: ToolCall, root: string): PathEntry[] {
                 path: args.pattern,
                 what: `\`${exec.name}\` pattern`,
                 outside: true,
+                rule: PATH_RULE.pattern,
+                scanSource: "search-pattern",
                 reason: `\`${exec.name}\` pattern is absolute or escapes the workspace: \`${args.pattern}\``
             });
         }
@@ -534,11 +605,18 @@ function genericEntry(value: string, root: string, what: string): PathEntry | un
         return {
             path: expanded,
             what,
-            outside, ...outside ? {reason: `${what} references the user home: \`${value}\``} : {}
+            outside,
+            rule: PATH_RULE.home,
+            scanSource: "generic", ...outside ? {reason: `${what} references the user home: \`${value}\``} : {}
         };
     }
     const outside = HOME_PREFIX.test(value) ? true : !lexicallyWithin(value, root);
-    return {path: value, what, outside, ...outside ? {reason: `${what} is outside the workspace: \`${value}\``} : {}};
+    // T47：泛化扫描同样标注分支词汇（绝对/逃逸/家目录/相对）。
+    const rule = HOME_PREFIX.test(value) ? PATH_RULE.home
+        : isAbsoluteToken(value) ? PATH_RULE.absolute
+            : isEscapeToken(value) ? PATH_RULE.escape
+                : PATH_RULE.relative;
+    return {path: value, what, outside, rule, scanSource: "generic", ...outside ? {reason: `${what} is outside the workspace: \`${value}\``} : {}};
 }
 
 /**

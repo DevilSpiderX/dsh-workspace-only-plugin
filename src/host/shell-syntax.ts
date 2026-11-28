@@ -806,18 +806,41 @@ function splitPwshCommas(words: ShellWord[]): ShellWord[] {
 }
 
 /**
+ * 把一条 bash/pwsh 命令切成带角色标注的词，并报告**数据源**（T47）：
+ * `ast` = tree-sitter 真语法树，`lexical` = 内置词法回落。
+ *
+ * 审批事件要记 `scan_source`：同一条命令在两种数据源下的结论可能不同
+ *（T46 的 `cmd /c` 只在语法树路径拿到 `command_name`），没有这一位就分不清
+ * "判定错" 与 "解析器没起来、走了保守回落"。**失败方向与
+ * {@link parseShellWords} 完全一致**（永不抛错、永不返回不完整信息）。
+ */
+export function parseShellWordsWithOrigin(command: string, dialect: ShellDialect = "bash"): {words: ShellWord[]; origin: "ast" | "lexical"} {
+    if (typeof command !== "string" || command === "") return {words: [], origin: syntaxParserState()};
+    let words: ShellWord[];
+    let origin: "ast" | "lexical" = "ast";
+    try {
+        words = astWords(command, dialect);
+    } catch {
+        origin = "lexical";
+        words = new WordScanner(command, dialect).scan();
+    }
+    return {words: dialect === "pwsh" ? splitPwshCommas(words) : words, origin};
+}
+
+/**
+ * 语法层当前状态（T47）：`ast` = 解析器已就绪，`lexical` = 尚未预热或永久
+ * 回落（`initSyntaxParsers` 失败）。只用于审计标注，不参与判定。
+ */
+export function syntaxParserState(): "ast" | "lexical" {
+    return parsers === void 0 ? "lexical" : "ast";
+}
+
+/**
  * 把一条 bash/pwsh 命令切成带角色标注的词。**tree-sitter 语法树优先**，
  * 词法回落兜底；两条数据源都永不抛错、永不返回不完整信息 ——
  * 无法识别的结构按普通词输出（保守方向）。pwsh 的逗号数组在出口
  * 拆成单路径词（一词一路径）。
  */
 export function parseShellWords(command: string, dialect: ShellDialect = "bash"): ShellWord[] {
-    if (typeof command !== "string" || command === "") return [];
-    let words: ShellWord[];
-    try {
-        words = astWords(command, dialect);
-    } catch {
-        words = new WordScanner(command, dialect).scan();
-    }
-    return dialect === "pwsh" ? splitPwshCommas(words) : words;
+    return parseShellWordsWithOrigin(command, dialect).words;
 }
