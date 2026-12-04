@@ -57,7 +57,15 @@ export const CHANNEL = {
     /** 任务 T2：被另一次 ask 的"总是允许该目录"批量放行。 */
     alwaysBatch: "always-batch",
     /** 任务 T6：快速 fail-closed —— 没有应答通道，不走回退链直接拒绝。 */
-    fastDeny: "fast-deny"
+    fastDeny: "fast-deny",
+    /**
+     * 任务 T48：超时拒绝后由「整理用模型」二次复核放行的一次性放行。
+     *
+     * 这是**独立通道**而不是 `panel`/`question`：它明确表示"这次放行没有经过
+     * 用户表态"，学习层据此不把它当正样本（见 `learn.ts` 的 `record`/`recordPolicy`
+     * 只认用户表态），审计也据此区分"用户点通过"与"模型代批"。
+     */
+    llmSecondOpinion: "llm-second-opinion"
 } as const;
 
 /** 决策来源通道值。 */

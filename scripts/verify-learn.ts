@@ -170,7 +170,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migrator.connect();
     const status = await migrator.status();
     await migrator.disconnect();
-    check("migration history recorded in _migrations", status.length === 5 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics", JSON.stringify(status));
+    check("migration history recorded in _migrations", status.length === 6 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion", JSON.stringify(status));
 }
 
 // --- T47：0005 迁移**可回滚**（down 真的把 12 列删掉，up 又能加回来） ---
@@ -192,8 +192,23 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("0005 adds all 12 diagnostic columns (T47)", DIAG.every((name) => after.includes(name)), JSON.stringify(after));
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    const rolled = await migrator.down({step: 1});
+    // 先回滚最新一条（T48 的 0006：二次审批审计表），再回滚 0005 的诊断列。
+    const rolledT48 = await migrator.down({step: 1});
     await migrator.disconnect();
+    const tableCount = (): number => {
+        const db = new DatabaseSync(dbPath, {readOnly: true});
+        try {
+            const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'second_opinion_events'").get() as {n: number};
+            return row.n;
+        } finally {
+            db.close();
+        }
+    };
+    check("0006 down drops the second-opinion audit table (T48)", rolledT48 === 1 && tableCount() === 0, String(tableCount()));
+    const migrator5 = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
+    await migrator5.connect();
+    const rolled = await migrator5.down({step: 1});
+    await migrator5.disconnect();
     const rolledColumns = columns();
     check("0005 down removes every diagnostic column (T47)", rolled === 1 && DIAG.every((name) => !rolledColumns.includes(name)), JSON.stringify(rolledColumns));
     check("0005 down keeps the decision columns (T47)", ["id", "verdict", "channel", "ms", "command_name"].every((name) => rolledColumns.includes(name)), JSON.stringify(rolledColumns));
@@ -202,6 +217,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migratorUp.up();
     await migratorUp.disconnect();
     check("0005 re-applies after a rollback (T47)", DIAG.every((name) => columns().includes(name)), JSON.stringify(columns()));
+    check("0006 re-applies after a rollback (T48)", tableCount() === 1, String(tableCount()));
 }
 
 // --- 五段签名：新旧异键隔离 + 方向锁（abs-path/硬路径不可学）+ 逐签名归纳 ---
@@ -449,7 +465,9 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
 {
     const source = readFileSync(fileURLToPath(new URL("../src/host/index.ts", import.meta.url)), "utf8");
     const calls = source.match(/recordApproval\(\{[\s\S]*?\}\)/gu) ?? [];
-    check("index.ts 两处 recordApproval 都带 commandName（T45）", calls.length === 2 && calls.every((call) => /commandName\s*:/u.test(call)), `${calls.length} calls`);
+    // T48 起多了一处（模型二次审批放行 `verdict: "llm-approved"` 的审计行），
+    // 但"每处都必须落 K1 同源命令名"这条不变。
+    check("index.ts 每处 recordApproval 都带 commandName（T45/T48）", calls.length >= 2 && calls.every((call) => /commandName\s*:/u.test(call)), `${calls.length} calls`);
 }
 
 // --- T43 装配看守：整理服务必须拿到**取值函数**而不是库对象快照 ---
@@ -461,6 +479,29 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     const snapshotPass = /db\s*:\s*learnService\s*\.\s*db\b/.exec(source);
     check("index.ts 不把 learnService.db 快照直接交给整理服务（T43）", snapshotPass === null, snapshotPass?.[0]);
     check("index.ts 以取值函数 + ready 信号装配整理服务（T43）", /db\s*:\s*\(\s*\)\s*=>\s*learnService\s*\.\s*db\b/u.test(source) && /ready\s*:\s*learnService\s*\.\s*ready\b/u.test(source));
+}
+
+// --- T49：模型配置是**插件级通用**的一项，设置页有独属区块 ---
+{
+    // 三件事必须同时成立，否则"搬出学习分组"就只是文案游戏：
+    // 1) 设置页有独立区块标题 `pluginModel.title`；
+    // 2) 该区块在「学习与自动整理」面板**之前**（读者顺序即语义顺序）；
+    // 3) 学习面板不再引用 `learn.model` / `learn.effort`（否则模型仍嵌在原分组里）。
+    const section = readFileSync(fileURLToPath(new URL("../src/client/WorkspaceOnlySection.tsx", import.meta.url)), "utf8");
+    const pluginAt = section.indexOf('t("pluginModel.title")');
+    const learnAt = section.indexOf('t("learn.title")');
+    check("设置页有独立的「插件用模型」区块（T49）", pluginAt >= 0, `pluginModel.title at ${pluginAt}`);
+    check("「插件用模型」区块排在「学习与自动整理」之前（T49）", pluginAt >= 0 && learnAt > pluginAt, `plugin=${pluginAt} learn=${learnAt}`);
+    check("学习面板不再内嵌模型/推理行（T49）", /learn\.(?:model|effort|modelAuto|effortDefault)\b/u.test(section) === false);
+    // Config 层：字段名必须仍是 llmModel / llmReasoningEffort（改名会丢用户已选模型）。
+    const indexSource = readFileSync(fileURLToPath(new URL("../src/host/index.ts", import.meta.url)), "utf8");
+    check("Config 仍用 llmModel/llmReasoningEffort（改名即丢已选模型，T49）",
+        /llmModel:\s*z\.string\(\)\.default\("auto"\)\.volatile\(\)/u.test(indexSource)
+        && /llmReasoningEffort:\s*z\.string\(\)\.default\("default"\)\.volatile\(\)/u.test(indexSource));
+    check("插件内只有一份模型配置（llmModel 只声明一次，T49）", (indexSource.match(/\bllmModel:/gu) ?? []).length === 1);
+    // 两种 LLM 功能都必须读同一字段（整理 + 二次复核）。
+    const sectionHasTwoReaders = (indexSource.match(/readVolatile\(config\.llmModel\)/gu) ?? []).length >= 2;
+    check("整理与二次复核读同一份插件用模型（T49）", sectionHasTwoReaders);
 }
 
 console.log(`${pass}/${total} passed`);
