@@ -189,6 +189,65 @@ export interface LlmTidyRun {
     readonly appliedCount: number;
 }
 
+/**
+ * 二次审批事件行（T48）：**每次 agent 调用 `workspace_only_second_opinion` 一行**
+ * （开关关闭时连一行都不写）。用途是定位模型误判，所以字段刻意冗余：被审批的
+ * 操作、提交给模型的原文、模型的原始返回与理由、原始拒绝原因、开关状态、耗时、
+ * 异常，全部在同一行内可读，不需要 join 也不需要回放会话日志。
+ */
+export interface SecondOpinionEvent {
+    /** 主键：uuidv7（时间有序）。 */
+    readonly id: string;
+    /** 调用时间（毫秒时间戳）。 */
+    readonly at: number;
+    /** dsh 会话 id（调用方会话）。 */
+    readonly sessionId: string;
+    /** 会话血缘根 id（白名单与一次性令牌的作用域）。 */
+    readonly rootId: string;
+    /** 被审批的工具名。 */
+    readonly tool: string;
+    /** 净化后的工具参数 JSON（内容类键只留长度；过期/超长写空串）。 */
+    readonly toolArgs: string;
+    /** 原始拒绝原因：`timeout`（唯一会进入 LLM 复核的一类）或匹配失败时的空串。 */
+    readonly denyCause: string;
+    /** 平台侧 `info.code`（`workspace-only/timeout` 等）。 */
+    readonly denyCode: string;
+    /** 卡片上的原始 reason 文本。 */
+    readonly reason: string;
+    /** 被审批的目标是否命中敏感文件规则（敏感面不进入二次审批）。 */
+    readonly sensitive: boolean;
+    /** 调用发生时功能开关的真实状态。 */
+    readonly switchOn: boolean;
+    /**
+     * 结论码（稳定词汇，便于聚合排查）：
+     * `disabled`（开关关闭，直接返回）/ `no-timeout`（没有可用的超时登记）/
+     * `args-mismatch`（参数与登记不符）/ `sensitive`（敏感目标）/
+     * `no-model`（没有可用模型）/ `invalid-output`（模型输出不可解析）/
+     * `llm-error`（调用异常或超时）/ `approved` / `rejected`。
+     */
+    readonly status: string;
+    /** 模型判定：`approve` / `reject`；未到模型时为空串。 */
+    readonly verdict: string;
+    /** 本次使用的模型（`provider::model`）。 */
+    readonly model: string;
+    /** 提交给模型的审批内容（system 段）。 */
+    readonly promptSystem: string;
+    /** 提交给模型的审批内容（user 段，含净化参数与拒绝原因）。 */
+    readonly promptUser: string;
+    /** 提示词摘要（sha256 前 32 位，便于跨行比对同一输入）。 */
+    readonly promptDigest: string;
+    /** 模型原始返回文本。 */
+    readonly output: string;
+    /** 模型给出的理由（解析后的 `reason` 字段）。 */
+    readonly reasoning: string;
+    /** 通过时发放的一次性放行令牌 id（未通过为空串）。 */
+    readonly tokenId: string;
+    /** 从调用到落库的毫秒数。 */
+    readonly ms: number;
+    /** 异常摘要（正常路径为空串）。 */
+    readonly error: string;
+}
+
 /** 事件表（Drizzle schema，列名与 DDL 一一对应；id 主键 = uuidv7）。 */
 const hitEvents = sqliteTable("hit_events", {
     id: text("id").primaryKey(),
@@ -285,6 +344,32 @@ const llmTidyRuns = sqliteTable("llm_tidy_runs", {
     appliedCount: integer("applied_count").notNull().default(0)
 });
 
+/** 二次审批审计表（T48，Drizzle schema；每次调用一行，定位模型误判用）。 */
+const secondOpinionEvents = sqliteTable("second_opinion_events", {
+    id: text("id").primaryKey(),
+    at: integer("at").notNull(),
+    sessionId: text("session_id"),
+    rootId: text("root_id"),
+    tool: text("tool").notNull(),
+    toolArgs: text("tool_args"),
+    denyCause: text("deny_cause"),
+    denyCode: text("deny_code"),
+    reason: text("reason"),
+    sensitive: integer("sensitive").notNull().default(0),
+    switchOn: integer("switch_on").notNull().default(0),
+    status: text("status").notNull(),
+    verdict: text("verdict"),
+    model: text("model"),
+    promptSystem: text("prompt_system"),
+    promptUser: text("prompt_user"),
+    promptDigest: text("prompt_digest"),
+    output: text("output"),
+    reasoning: text("reasoning"),
+    tokenId: text("token_id"),
+    ms: integer("ms").notNull(),
+    error: text("error")
+});
+
 /** 存储面（`learn.ts` 消费；不可用 stub 与真实现同形）。id 由存储层生成（uuidv7）。 */
 export interface LearnDb {
     readonly available: boolean;
@@ -317,6 +402,10 @@ export interface LearnDb {
     recordTidyRun(run: Omit<LlmTidyRun, "id">): void;
     /** LLM 整理审计：最近 `limit` 行（新→旧）。 */
     tidyRuns(limit: number): LlmTidyRun[];
+    /** 二次审批审计（T48）：追加一行（每次 agent 调用一行）。 */
+    recordSecondOpinion(event: Omit<SecondOpinionEvent, "id">): void;
+    /** 二次审批审计：最近 `limit` 行（新→旧，供开发者定位误判）。 */
+    secondOpinionEvents(limit: number): SecondOpinionEvent[];
     /** 重置全部学习数据（T39 设置页按钮）：清空六张学习表。 */
     resetAll(): void;
     /** 事件保留期压实（`at` 早于 `olderThanMs` 的行删除）。 */
@@ -350,6 +439,9 @@ export function unavailableDb(detail: string): LearnDb {
         recordTidyRun: () => {
         },
         tidyRuns: () => [],
+        recordSecondOpinion: () => {
+        },
+        secondOpinionEvents: () => [],
         resetAll: () => {
         },
         prune: () => {
@@ -732,6 +824,72 @@ export async function openLearnDb(path: string): Promise<LearnDb> {
                 return [];
             }
         },
+        recordSecondOpinion(event) {
+            try {
+                db.insert(secondOpinionEvents).values({
+                    id: uuidv7(),
+                    at: event.at,
+                    sessionId: event.sessionId.slice(0, 256) || null,
+                    rootId: event.rootId.slice(0, 256) || null,
+                    tool: event.tool.slice(0, 256),
+                    toolArgs: event.toolArgs.slice(0, 8192) || null,
+                    denyCause: event.denyCause.slice(0, 64) || null,
+                    denyCode: event.denyCode.slice(0, 128) || null,
+                    reason: event.reason.slice(0, 4096) || null,
+                    sensitive: event.sensitive ? 1 : 0,
+                    switchOn: event.switchOn ? 1 : 0,
+                    status: event.status.slice(0, 64),
+                    verdict: event.verdict.slice(0, 32) || null,
+                    model: event.model.slice(0, 256) || null,
+                    // 提示词与模型返回是排查误判的主证据：留足余量（16 万字符），
+                    // 超出只截断、绝不因长度丢整行。
+                    promptSystem: event.promptSystem.slice(0, 65_536) || null,
+                    promptUser: event.promptUser.slice(0, 65_536) || null,
+                    promptDigest: event.promptDigest.slice(0, 128) || null,
+                    output: event.output.slice(0, 65_536) || null,
+                    reasoning: event.reasoning.slice(0, 8192) || null,
+                    tokenId: event.tokenId.slice(0, 128) || null,
+                    ms: event.ms,
+                    error: event.error.slice(0, 4096) || null
+                }).run();
+            } catch {
+                // 审计单行写失败只丢这一条记录（绝不反过来阻塞审批流程）。
+            }
+        },
+        secondOpinionEvents(limit) {
+            try {
+                return db.select().from(secondOpinionEvents)
+                    .orderBy(desc(secondOpinionEvents.at))
+                    .limit(Math.max(1, Math.min(limit, 200)))
+                    .all()
+                    .map((row) => ({
+                        id: String(row.id),
+                        at: row.at,
+                        sessionId: row.sessionId ?? "",
+                        rootId: row.rootId ?? "",
+                        tool: row.tool,
+                        toolArgs: row.toolArgs ?? "",
+                        denyCause: row.denyCause ?? "",
+                        denyCode: row.denyCode ?? "",
+                        reason: row.reason ?? "",
+                        sensitive: row.sensitive === 1,
+                        switchOn: row.switchOn === 1,
+                        status: row.status,
+                        verdict: row.verdict ?? "",
+                        model: row.model ?? "",
+                        promptSystem: row.promptSystem ?? "",
+                        promptUser: row.promptUser ?? "",
+                        promptDigest: row.promptDigest ?? "",
+                        output: row.output ?? "",
+                        reasoning: row.reasoning ?? "",
+                        tokenId: row.tokenId ?? "",
+                        ms: row.ms,
+                        error: row.error ?? ""
+                    }));
+            } catch {
+                return [];
+            }
+        },
         resetAll() {
             try {
                 db.delete(hitEvents).run();
@@ -748,6 +906,9 @@ export async function openLearnDb(path: string): Promise<LearnDb> {
             try {
                 db.delete(hitEvents).where(lt(hitEvents.at, olderThanMs)).run();
                 db.delete(approvalEvents).where(lt(approvalEvents.at, olderThanMs)).run();
+                // T48：二次审批审计是**审计**而非学习数据 —— 只按保留期压实，
+                // 不被 resetAll 清掉（重置学习不该抹掉误判现场）。
+                db.delete(secondOpinionEvents).where(lt(secondOpinionEvents.at, olderThanMs)).run();
             } catch {
                 // 压实失败下轮再来。
             }

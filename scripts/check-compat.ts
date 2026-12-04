@@ -401,6 +401,21 @@ function main(): void {
         }
     }
 
+    // 16. dsh-tools 工具注册面（T48）：二次审批工具走 `ctx.tools.register()`
+    //     + `when` 条件（开关关闭时对 agent 不可见），definition 的 `output.render`
+    //     是注册期的硬校验。这条看守钉住那三处仍存在；词汇探测同样聚合 lib/
+    //     全部 chunk（拆包布局不是契约）。
+    {
+        const found = locateLibs("dsh-tools", roots);
+        if (found === void 0) {
+            record(false, "tool registration surface (T48)", "dsh-tools lib/ not found in any source root — the second-opinion tool registration cannot be verified");
+        } else {
+            const shapes = ["output.render", "cannot resolve availability of tool", "isConcurrencySafe", '"ABORTED_BEFORE_DISPATCH"'];
+            const gone = shapes.filter((needle) => !found.text.includes(needle));
+            record(gone.length === 0, "tool registration surface (T48)", gone.length === 0 ? void 0 : `tool registration contract drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify lib/second-opinion-tool.js against ctx.tools.register()`);
+        }
+    }
+
     for (const title of passes) console.log(`PASS  ${title}`);
     for (const failure of failures) {
         console.log(`FAIL  ${failure.title}`);

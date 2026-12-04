@@ -18,12 +18,13 @@
  * `false` 映射为 `workspace`（仅工作区内）—— 这样已发布的会话升级后继续放行，
  * 而已加锁的会话依旧受限。
  *
- * 子代理继承：委派出去的子会话（header `parentSession`）以父会话档位为起点，
- * 而非最严默认值 —— 与平台自身对委派沙箱与审批策略采用的一次性快照语义一致。
- * 首次解析时快照以 `{ scope, inherited: true }` 记录盖在子会话自己的日志上，
- * 此后父会话的变更绝不会渗入子会话，反之亦然。血缘行走防环且有深度上限；
- * 任何无法解析的链路都降级到最严默认值。丢记录会重新推导初始值
- * （子代理子会话取父快照，其余取最严默认值）。
+ * 血缘根共享：档位的作用域是会话的**血缘根**（顶层主代理，见 `rootSessionIdOf`），
+ * 而不是单个会话 id —— 主代理窗口与它所有子代理窗口读写同一个键，任一处修改
+ * 即刻对整个血缘生效（不再有「创建时快照定格、之后父子各自独立」的语义）。
+ * 档位记录只写在血缘根会话自己的日志上；子会话日志里遗留的旧定格记录
+ * （`{ scope, inherited: true }`）不再参与读值，方向是收紧（以根为准）。
+ * 血缘行走防环且有深度上限；任何无法解析的链路都降级到最严默认值
+ * （fail-closed：宁可多问，绝不把别的会话的授权当成自己的）。
  */
 import {appendPluginRecord, pluginRecordOf} from "@deepseek-ai/dsh-session";
 import type {PluginRecordMap, PluginRecordType, Session, SessionSeq} from "@deepseek-ai/dsh-session";
@@ -105,7 +106,10 @@ declare module "@deepseek-ai/dsh-session" {
     }
 }
 
-/** 会话档位的进程内权威值，按会话 id 索引。 */
+/**
+ * 会话档位的进程内权威值，按**血缘根 id** 索引（不是单个会话 id）——
+ * 主代理及其全部子代理/fork 共用同一个键，因此任一处修改对整个血缘生效。
+ */
 const liveScope = new Map<string, Scope>();
 
 /** 血缘解析器：由调用点（index）注入，把父会话 id 解析为 Session 对象。 */
@@ -126,10 +130,12 @@ export function recordEvent<K extends Extract<keyof PluginRecordMap, PluginRecor
 }
 
 /**
- * 读取单个会话已记录的档位折叠值（最后一条记录胜出）。当会话自己的日志里
- * 没有任何档位记录时返回 `undefined` —— 由调用方在最严默认值（普通会话）与
- * 父继承（子代理子会话）之间做选择。同时接受当前的 `{ scope }` 形状
- * （含 `{ scope, inherited: true }` 快照戳记）与旧版 `{ enabled }` 旁路形状。
+ * 读取一个会话已记录的档位折叠值（最后一条记录胜出）。当该会话自己的日志里
+ * 没有任何档位记录时返回 `undefined` —— 由调用方决定是否回落到最严默认值。
+ *
+ * 只对**血缘根会话**调用（见 {@link scopeKeyOf}）：子会话日志里遗留的旧定格
+ * 记录（`{ scope, inherited: true }`）不再参与读值，方向是收紧（以根为准）。
+ * 同时接受当前的 `{ scope }` 形状与旧版 `{ enabled }` 旁路形状。
  */
 function foldScopeEntry(session: Session): Scope | undefined {
     try {
@@ -149,48 +155,48 @@ function foldScopeEntry(session: Session): Scope | undefined {
     return void 0;
 }
 
-/** 父血缘行走的深度上限；超过后整条链降级到最严默认值。 */
+/** 血缘行走的深度上限；超过后停在最后解析成功的节点（收紧方向）。 */
 const INHERIT_MAX_DEPTH = 32;
 
 /**
- * 单个会话的生效档位，解析顺序：实时值 → 会话自己的记录 → 继承的父快照
- * （仅子代理子会话）。继承分支会把快照盖到子会话自己的日志上，使该值在
- * 首次解析时定格；`visited`（以起始会话 id 为种子）加上 `depth` 保证畸形血缘
- * （成环）降级到最严默认值而不是无限递归。
+ * 档位的作用域键：会话对象的**血缘根 id**（顶层主代理），解析不到血缘时退回
+ * 会话自身 id（收紧方向）。裸会话 id 视为已归一的键、原样使用。
  */
-function scopeOf(session: Session, resolveParent: ResolveParent | undefined, visited: Set<string>, depth: number): Scope {
-    const live = liveScope.get(session.id);
-    if (live !== void 0) return live;
-    const folded = foldScopeEntry(session);
-    if (folded !== void 0) {
-        liveScope.set(session.id, folded);
-        return folded;
-    }
-    const parentId = session.header?.parentSession;
-    const chainable = typeof resolveParent === "function"
-        && typeof parentId === "string" && parentId !== ""
-        && !visited.has(parentId) && depth < INHERIT_MAX_DEPTH;
-    if (!chainable) {
-        liveScope.set(session.id, SCOPE.workspace);
-        return SCOPE.workspace;
-    }
-    visited.add(parentId);
-    let parent: Session | null | undefined;
+export function scopeKeyOf(sessionOrId: Session | string | null | undefined, resolveParent?: ResolveParent): string | undefined {
+    if (sessionOrId === void 0 || sessionOrId === null) return void 0;
+    if (typeof sessionOrId === "string") return sessionOrId;
+    return rootSessionIdOf(sessionOrId, resolveParent) ?? sessionOrId.id;
+}
+
+/**
+ * 取血缘根的 Session 对象（用于把档位记录写进根的日志）。根就是会话自身时
+ * 直接返回；否则经解析器取根对象，解析失败返回 `undefined`（只写实时值，
+ * 由根的下一个开放轮次里的 {@link ensureScopePersisted} 补写）。
+ */
+function rootSessionOf(session: Session, resolveParent: ResolveParent | undefined, rootId: string): Session | undefined {
+    if (rootId === session.id) return session;
+    if (typeof resolveParent !== "function") return void 0;
     try {
-        parent = resolveParent(parentId);
+        return resolveParent(rootId) ?? void 0;
     } catch {
-        parent = void 0;
+        return void 0;
     }
-    if (parent === void 0 || parent === null) {
-        liveScope.set(session.id, SCOPE.workspace);
-        return SCOPE.workspace;
-    }
-    const inherited = scopeOf(parent, resolveParent, visited, depth + 1);
-    liveScope.set(session.id, inherited);
-    // 把继承来的快照钉在子会话自己的日志上。追加失败由下一个开放轮次里的
-    // `ensureScopePersisted` 重新落盘。
-    recordEvent(session, RECORD.bypass, {scope: inherited, inherited: true});
-    return inherited;
+}
+
+/**
+ * 一个会话的生效档位（作用域是整个血缘）：进程内实时值 → 血缘根会话的记录 →
+ * 最严默认值。`liveScope` 以血缘根 id 为键，所以主代理与所有子代理读写的是
+ * 同一个值，任一处修改立刻对整个血缘生效。
+ */
+function scopeOf(session: Session, resolveParent: ResolveParent | undefined): Scope {
+    const rootId = scopeKeyOf(session, resolveParent) ?? session.id;
+    const live = liveScope.get(rootId);
+    if (live !== void 0) return live;
+    const rootSession = rootSessionOf(session, resolveParent, rootId);
+    const folded = rootSession === void 0 ? void 0 : foldScopeEntry(rootSession);
+    const resolved = folded ?? SCOPE.workspace;
+    liveScope.set(rootId, resolved);
+    return resolved;
 }
 
 /**
@@ -224,8 +230,8 @@ export function rootSessionIdOf(session: Session | string | null | undefined, re
 }
 
 /**
- * 生效的会话档位：实时值优先，重启后回放记录，然后（带 `resolveParent` 解析器的
- * 子代理子会话）取父会话的一次性快照。接受 Session 对象或裸会话 id（仅查实时值）。
+ * 生效的会话档位（作用域是**整个血缘**，主代理与所有子代理同值）。
+ * 接受 Session 对象（含血缘行走）或裸会话 id（视为已归一的血缘根键，只查实时值）。
  */
 export function sessionScope(sessionOrId: Session | string | null | undefined, resolveParent?: ResolveParent): Scope {
     if (sessionOrId === void 0 || sessionOrId === null) return SCOPE.workspace;
@@ -233,38 +239,49 @@ export function sessionScope(sessionOrId: Session | string | null | undefined, r
         const live = liveScope.get(sessionOrId);
         return live === void 0 ? SCOPE.workspace : live;
     }
-    return scopeOf(sessionOrId, resolveParent, new Set([sessionOrId.id]), 0);
+    return scopeOf(sessionOrId, resolveParent);
 }
 
 /**
- * 设置会话的访问档位并以插件记录持久化。
- * 接受 Session 对象或裸会话 id；仅 id 的变更先留在内存里，由下一个轮次中的
- * {@link ensureScopePersisted} 重新落盘。
+ * 设置会话的访问档位并以插件记录持久化。作用域是**血缘根**：主代理窗口与
+ * 任一子代理窗口调这个函数，改的都是同一条记录、同一个实时值（所有窗口立即
+ * 看到同一档位）。
+ *
+ * 接受 Session 对象或裸会话 id；记录写进血缘根会话自己的日志。根解析不到
+ * 会话对象时只写实时值，由根的下一个开放轮次里的 {@link ensureScopePersisted}
+ * 补写（绝不把记录写到别的会话上）。
+ *
+ * @returns 实际生效的档位（供调用方广播/回显）。
  */
-export function setSessionScope(sessionOrId: Session | string | null | undefined, scope: unknown): Scope {
+export function setSessionScope(sessionOrId: Session | string | null | undefined, scope: unknown, resolveParent?: ResolveParent): Scope {
     if (sessionOrId === void 0 || sessionOrId === null) return SCOPE.workspace;
     const session = typeof sessionOrId === "string" ? void 0 : sessionOrId;
-    const id: string = session === void 0 ? String(sessionOrId) : session.id;
+    const rootId = scopeKeyOf(sessionOrId, resolveParent) ?? (session === void 0 ? String(sessionOrId) : session.id);
     const next = normalizeScope(scope);
-    liveScope.set(id, next);
-    if (session !== void 0) recordEvent(session, RECORD.bypass, {scope: next});
+    liveScope.set(rootId, next);
+    const rootSession = session === void 0 ? void 0 : rootSessionOf(session, resolveParent, rootId);
+    if (rootSession !== void 0) recordEvent(rootSession, RECORD.bypass, {scope: next});
     return next;
 }
 
 /**
- * 对尚未落进持久日志的实时档位重新落盘。
- * 在门禁内（开放轮次中）调用，这样即使变更发生在两轮之间，UI 切换的档位也能
- * 在重启后存活。
+ * 对尚未落进持久日志的实时档位重新落盘。在门禁内（开放轮次中）调用，这样即使
+ * 变更发生在两轮之间，UI 切换的档位也能在重启后存活。
+ *
+ * 只看血缘根：子会话的 turn 也会把根的实时值补写进**根**的日志（记录只写根）。
  */
-export function ensureScopePersisted(session: Session | undefined): void {
+export function ensureScopePersisted(session: Session | undefined, resolveParent?: ResolveParent): void {
     if (session === void 0) return;
-    const live = liveScope.get(session.id);
+    const rootId = scopeKeyOf(session, resolveParent) ?? session.id;
+    const live = liveScope.get(rootId);
     if (live === void 0) return;
+    const rootSession = rootSessionOf(session, resolveParent, rootId);
+    if (rootSession === void 0) return;
     // 这里无记录按最严默认值处理（写入时机与之前一致）：只有实时值与持久化
-    // 折叠值不同才重新落盘 —— 包括首次戳记失败的继承快照。
-    const folded = foldScopeEntry(session) ?? SCOPE.workspace;
+    // 折叠值不同才重新落盘。
+    const folded = foldScopeEntry(rootSession) ?? SCOPE.workspace;
     if (folded === live) return;
-    recordEvent(session, RECORD.bypass, {scope: live});
+    recordEvent(rootSession, RECORD.bypass, {scope: live});
 }
 
 /** 单次门禁 ask 的审计事件对，以及 always-added 轨迹（任务 B）。 */

@@ -32,13 +32,33 @@ interface SettingsDescribeResponse {
     readonly writable?: unknown;
 }
 
-/** 任务 T39：学习层 Config 字段的展示形状（自动审批开关/LLM 整理开关/模型/推理等级）。 */
+/**
+ * 任务 T39：学习层与插件级模型 Config 字段的展示形状。
+ *
+ * T49 起 `llmModel` / `llmReasoningEffort` 的语义明确为**插件级通用模型**：
+ * 设置页把它们放在独立的「插件用模型」区块（不再嵌在「学习与自动整理」里），
+ * 插件内所有需要大模型的功能（LLM 整理、T48 超时后的二次复核）都读这一份。
+ *
+ * **字段名刻意不改**：改名字会让老配置里的值变成孤儿键，必须写迁移与回退兜底
+ * 才能不丢用户已选模型；本次需求只是"换位置 + 换显示名"，保持字段名即零迁移、
+ * 零丢失。显示名与字段名的分离本来就是这个仓库的既有做法（`learn.model` 文案
+ * 键 ↔ `llmModel` 字段）。
+ */
 export interface LearnConfigView {
     /** T40：学习结果自动审批总闸（关闭后继续学习、只是每次询问）。 */
     autoApproveFromHistory: boolean;
     llmAssist: boolean;
+    /** 插件级通用模型（`"auto"` = 跟随当前模型，或 `"provider::model"`）。 */
     llmModel: string;
+    /** 该模型的推理等级（`"default"` 或模型支持的档位名）。 */
     llmReasoningEffort: string;
+    /**
+     * T48：超时拒绝后允许 agent 请插件用模型二次复核（默认关）。
+     *
+     * 关闭时该工具既不进 agent 可见工具列表，也不写任何审计记录 —— 因此这是
+     * 一个"彻底不存在"的开关，而不是"只是不生效"。
+     */
+    llmSecondOpinion: boolean;
 }
 
 /**
@@ -316,11 +336,34 @@ const WorkspaceOnlySettingsController = class {
     /** 任务 D：设置某个会话的访问档位（workspace / outside-read / outside-write）。 */
     async setScope(sessionId: string, scope: string): Promise<void> {
         try {
-            this.unwrap(await this.call("setScope", {sessionId, scope}));
+            const result = this.unwrap(await this.call("setScope", {sessionId, scope})) as {scope?: unknown; rootId?: unknown} | undefined;
+            // 乐观落地：Host 返回的 rootId/生效档位立即写进快照，事件/重拉到达前
+            // 按钮回显就不会闪回旧档位（档位作用域是血缘根，全血缘同值）。
+            if (result !== void 0 && typeof result.rootId === "string" && typeof result.scope === "string") {
+                this.applyScope(result.rootId, result.scope);
+            }
             await this.refreshRemote();
         } catch (error) {
             this.fail(error);
         }
+    }
+
+    /**
+     * 跨窗口同步（档位）：把某个**血缘根**的新档位直接落到快照。
+     *
+     * 档位的作用域是血缘根（Host 侧 `session-state.ts` 的 `scopeKeyOf`），所以
+     * 主代理与它所有子代理的条目必须一起改——任何窗口改档位后，Host 广播
+     * `settings/document-updated` 的 `scopeChanged`，这里据此一次性更新，不等
+     * 远端重拉（重拉仍在后台兜底）。
+     */
+    applyScope(rootId: string, scope: string): void {
+        if (typeof rootId !== "string" || rootId === "" || typeof scope !== "string") return;
+        this.store.update((state) => {
+            const sessions = state.sessions ?? [];
+            const next = sessions.map((entry) => entry.id === rootId || entry.rootId === rootId ? {...entry, scope} : entry);
+            // 整替返回新数组：`update` 的浅草稿对数组不安全（AGENTS.md 契约）。
+            state.sessions = next;
+        });
     }
 
     /** 任务 T39：写回学习层 Config 字段（LLM 整理开关/模型/推理等级）。 */
@@ -399,7 +442,9 @@ const WorkspaceOnlySettingsController = class {
                 autoApproveFromHistory: view.value?.autoApproveFromHistory !== false,
                 llmAssist: view.value?.llmAssist !== false,
                 llmModel: typeof view.value?.llmModel === "string" ? view.value.llmModel as string : "auto",
-                llmReasoningEffort: typeof view.value?.llmReasoningEffort === "string" ? view.value.llmReasoningEffort as string : "default"
+                llmReasoningEffort: typeof view.value?.llmReasoningEffort === "string" ? view.value.llmReasoningEffort as string : "default",
+                // T48：默认关闭（旧宿主缺字段也按关闭处理，与 host 侧 fail-closed 一致）。
+                llmSecondOpinion: view.value?.llmSecondOpinion === true
             };
             state.revision = typeof view.revision === "number" ? view.revision : state.revision;
         });

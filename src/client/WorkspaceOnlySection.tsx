@@ -203,13 +203,32 @@ export function WorkspaceOnlySection(
     const deny = state.deny ?? [];
     const recent = state.recent ?? [];
     const sessions = state.sessions ?? [];
-    const widened = sessions.filter((session) => session.scope !== "workspace");
+    // 档位作用域是血缘根：主代理与它全部子代理同值，所以这里按 rootId 去重，
+    // 一个血缘只列一行；取消也写回该血缘的根 id（写入本来就落在根上）。
+    // 旧快照没有 rootId 的条目按自身 id 参与去重（向后兼容）。
+    const widenedRoots: Array<{id: string; label: string; scope: string}> = (() => {
+        const seen = new Set<string>();
+        const rows: Array<{id: string; label: string; scope: string}> = [];
+        for (const session of sessions) {
+            if (session.scope === "workspace") continue;
+            const key = typeof session.rootId === "string" && session.rootId !== "" ? session.rootId : session.id;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const rootRow = sessions.find((entry) => entry.id === key) ?? session;
+            rows.push({
+                id: key,
+                label: (rootRow.cwd || "").trim() !== "" ? String(rootRow.cwd) : key,
+                scope: session.scope
+            });
+        }
+        return rows;
+    })();
     const scopeLabel = (scope: string): string => {
         const option = SCOPE_OPTIONS.find((item) => item.id === scope);
         return option === void 0 ? String(scope) : t(option.labelKey);
     };
     // 任务 T39：学习层配置的展示值（旧宿主缺字段时取默认）。
-    const learn = state.learnConfig ?? {autoApproveFromHistory: true, llmAssist: true, llmModel: "auto", llmReasoningEffort: "default"};
+    const learn = state.learnConfig ?? {autoApproveFromHistory: true, llmAssist: true, llmModel: "auto", llmReasoningEffort: "default", llmSecondOpinion: false};
     // 任务 T45：LLM 整理产出的组规则（旧宿主无该端点 → 空数组，区块照常显示"暂无"）。
     const groupRules = state.llmGroupRules ?? [];
     const catalogGroups = parseCatalogGroups(catalog);
@@ -224,13 +243,13 @@ export function WorkspaceOnlySection(
     const efforts = selectedModel?.efforts ?? [];
     // T39-fix：Menu 弹层的选项表（`group` 首现时由 PickRow 插分组标题）。
     const modelOptions: ReadonlyArray<{id: string; label: string; group?: string | undefined}> = [
-        {id: "auto", label: t("learn.modelAuto")},
+        {id: "auto", label: t("pluginModel.modelAuto")},
         ...catalogGroups.flatMap((group) => group.models.map((model) => ({
             id: `${group.id}::${model.id}`, label: model.name, group: group.name
         })))
     ];
     const effortOptions: ReadonlyArray<{id: string; label: string; group?: string | undefined}> = [
-        {id: "default", label: t("learn.effortDefault")},
+        {id: "default", label: t("pluginModel.effortDefault")},
         ...efforts.map((effort) => ({id: effort.id, label: effort.name}))
     ];
     return (
@@ -395,19 +414,19 @@ export function WorkspaceOnlySection(
                         ))}
                     </div>
                 )}
-                {widened.length === 0 ? null : (
+                {widenedRoots.length === 0 ? null : (
                     <div className={entryRowCss.list}>
                         <div className={css.title}>{t("session.title")}</div>
-                        {widened.map((session) => (
-                            <div className={entryRowCss.item} key={session.id}>
-                                <span className={entryRowCss.path} title={session.id}>{session.cwd || session.id}</span>
-                                <span className={css.badge}>{scopeLabel(session.scope)}</span>
+                        {widenedRoots.map((entry) => (
+                            <div className={entryRowCss.item} key={entry.id}>
+                                <span className={entryRowCss.path} title={entry.id}>{entry.label}</span>
+                                <span className={css.badge}>{scopeLabel(entry.scope)}</span>
                                 <button
                                     type="button"
                                     className={entryRowCss.mini}
                                     disabled={busy}
                                     onClick={() => {
-                                        setScope(session.id, "workspace");
+                                        setScope(entry.id, "workspace");
                                     }}
                                 >
                                     {t("session.cancel")}
@@ -417,6 +436,45 @@ export function WorkspaceOnlySection(
                     </div>
                 )}
             </div>
+            {/* T49：插件级通用模型 —— 独立区块。插件内所有需要大模型的功能
+                （学习数据整理 + 超时后的二次复核）都读这一份配置；字段名仍是
+                `llmModel`/`llmReasoningEffort`，因此已选模型不会因这次搬迁丢失。 */}
+            <div className={css.panel}>
+                <div className={css.title}>{t("pluginModel.title")}</div>
+                <div className={entryRowCss.list}>
+                    <div className={css.desc}>{t("pluginModel.desc")}</div>
+                    {catalogFailed ? <div className={css.learnError}>{t("learn.catalogError")}</div> : null}
+                    <div className={entryRowCss.item}>
+                        <span className={entryRowCss.path}>{t("pluginModel.model")}</span>
+                        <PickRow
+                            value={learn.llmModel}
+                            options={modelOptions}
+                            disabled={busy || !state.writable}
+                            onPick={(id) => {
+                                changeLearnConfig({llmModel: id, llmReasoningEffort: "default"});
+                            }}
+                        />
+                    </div>
+                    {efforts.length === 0 ? (
+                        <div className={entryRowCss.item}>
+                            <span className={entryRowCss.path}>{t("pluginModel.effort")}</span>
+                            <span>{t("pluginModel.effortDefault")}</span>
+                        </div>
+                    ) : (
+                        <div className={entryRowCss.item}>
+                            <span className={entryRowCss.path}>{t("pluginModel.effort")}</span>
+                            <PickRow
+                                value={learn.llmReasoningEffort === "default" || efforts.some((effort) => effort.id === learn.llmReasoningEffort) ? learn.llmReasoningEffort : "default"}
+                                options={effortOptions}
+                                disabled={busy || !state.writable}
+                                onPick={(id) => {
+                                    changeLearnConfig({llmReasoningEffort: id});
+                                }}
+                            />
+                        </div>
+                    )}
+                </div>
+            </div>
             <div className={css.panel}>
                 <div className={css.title}>{t("learn.title")}</div>
                 {/* T39-fix：写回失败/目录失败的错误不再无声（此前只进顶部描述区，易被当"无反应"）。 */}
@@ -424,6 +482,8 @@ export function WorkspaceOnlySection(
                 {catalogFailed ? <div className={css.learnError}>{t("learn.catalogError")}</div> : null}
                 <div className={entryRowCss.list}>
                     <div className={css.desc}>{t("learn.desc")}</div>
+                    {/* T49：模型已搬到上方独立区块，这里只留一行指引，避免读者以为配置没了。 */}
+                    <div className={css.desc}>{t("learn.machineHint")}</div>
                     <div className={entryRowCss.item}>
                         <span className={entryRowCss.path}>{t("learn.autoApprove")}</span>
                         <Switch
@@ -437,6 +497,18 @@ export function WorkspaceOnlySection(
                     </div>
                     <div className={css.desc}>{t("learn.autoApproveDesc")}</div>
                     <div className={entryRowCss.item}>
+                        <span className={entryRowCss.path}>{t("learn.secondOpinion")}</span>
+                        <Switch
+                            checked={learn.llmSecondOpinion}
+                            label={t("learn.secondOpinion")}
+                            disabled={busy || !state.writable}
+                            onChange={(next) => {
+                                changeLearnConfig({llmSecondOpinion: next});
+                            }}
+                        />
+                    </div>
+                    <div className={css.desc}>{t("learn.secondOpinionDesc")}</div>
+                    <div className={entryRowCss.item}>
                         <span className={entryRowCss.path}>{t("learn.assist")}</span>
                         <Switch
                             checked={learn.llmAssist}
@@ -447,35 +519,6 @@ export function WorkspaceOnlySection(
                             }}
                         />
                     </div>
-                    <div className={entryRowCss.item}>
-                        <span className={entryRowCss.path}>{t("learn.model")}</span>
-                        <PickRow
-                            value={learn.llmModel}
-                            options={modelOptions}
-                            disabled={busy || !state.writable}
-                            onPick={(id) => {
-                                changeLearnConfig({llmModel: id, llmReasoningEffort: "default"});
-                            }}
-                        />
-                    </div>
-                    {efforts.length === 0 ? (
-                        <div className={entryRowCss.item}>
-                            <span className={entryRowCss.path}>{t("learn.effort")}</span>
-                            <span>{t("learn.effortDefault")}</span>
-                        </div>
-                    ) : (
-                        <div className={entryRowCss.item}>
-                            <span className={entryRowCss.path}>{t("learn.effort")}</span>
-                            <PickRow
-                                value={learn.llmReasoningEffort === "default" || efforts.some((effort) => effort.id === learn.llmReasoningEffort) ? learn.llmReasoningEffort : "default"}
-                                options={effortOptions}
-                                disabled={busy || !state.writable}
-                                onPick={(id) => {
-                                    changeLearnConfig({llmReasoningEffort: id});
-                                }}
-                            />
-                        </div>
-                    )}
                     <div className={entryRowCss.item}>
                         <span className={entryRowCss.path}>{tidyInfo === null ? "" : tidyInfo}</span>
                         <button

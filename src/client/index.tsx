@@ -83,10 +83,17 @@ export interface ClientContext {
     effect(execute: () => unknown, label?: string): unknown;
 }
 
-/** `settings/document-updated` 的额外载荷（ask / askDone）。 */
+/** `settings/document-updated` 的额外载荷（ask / askDone / 档位与白名单跨窗口同步）。 */
 interface DocumentUpdatedExtra {
     readonly ask?: AskWire | undefined;
     readonly askDone?: {readonly requestId?: unknown} | undefined;
+    /**
+     * 档位变更广播（Host 在 `setScope` 落库后发出）。档位作用域是血缘根，
+     * 所有窗口据此把该血缘下全部会话条目的档位一次改到位。
+     */
+    readonly scopeChanged?: {readonly rootId?: unknown; readonly scope?: unknown} | undefined;
+    /** 白名单条目增删广播（会话级与全局），触发管理快照重拉。 */
+    readonly listsChanged?: unknown;
 }
 
 function apply(ctx: ClientContext): void {
@@ -419,6 +426,21 @@ function apply(ctx: ClientContext): void {
             }
             if (extra?.askDone != null) {
                 closePanel(extra.askDone);
+                return;
+            }
+            // 档位/白名单的跨窗口同步：Host 在 `setScope`、`addAlways`/`removeAlways`
+            // 落库后广播。档位先乐观落地（不等重拉，避免回显闪回），再后台重拉兜底；
+            // 白名单只有重拉。
+            if (extra?.scopeChanged != null) {
+                const changed = extra.scopeChanged;
+                if (typeof changed.rootId === "string" && typeof changed.scope === "string") {
+                    controller.applyScope(changed.rootId, changed.scope);
+                }
+                void controller.refreshRemote();
+                return;
+            }
+            if (extra?.listsChanged != null) {
+                void controller.refreshRemote();
                 return;
             }
             if (ns !== "workspace-only") return;

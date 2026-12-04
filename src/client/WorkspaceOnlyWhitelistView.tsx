@@ -31,9 +31,14 @@ export function WorkspaceOnlyWhitelistView({useWorkspaceOnly, sessionId, addEntr
     // 会话级条目按血缘根（主会话 id）过滤：子代理会话的视图与它的主会话
     // 共享同一批条目，不同主会话互相隔离（T20）。rootId/root 取自管理快照
     //（sessions[]），每次 store 发布都重新读取，首份快照到位后列表就保持正确。
-    const row = (state.sessions ?? []).find((entry) => entry.id === sessionId);
-    const rootId = row?.rootId ?? sessionId;
-    const root = row?.cwd ?? "";
+    // 子代理尚未进快照时按 rootId 反查同血缘的条目，**不退回到自身 id**——
+    // 那会显示一个空列表、并让写入落到只有它自己看得到的目录上。
+    const sessions = state.sessions ?? [];
+    const own = sessions.find((entry) => entry.id === sessionId);
+    const lineage = own ?? sessions.find((entry) => typeof entry.rootId === "string" && entry.rootId === sessionId);
+    const rootId = lineage?.rootId ?? sessionId;
+    const rootRow = sessions.find((entry) => entry.id === rootId) ?? lineage;
+    const root = rootRow?.cwd ?? "";
     const entries = scopedEntries(state.always ?? [], rootId);
     return (
         <div className={css.view}>

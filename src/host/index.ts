@@ -1,7 +1,7 @@
 import {realpathSync} from "node:fs";
 import {basename, dirname, isAbsolute, join, resolve} from "node:path";
 import z from "@deepseek-ai/schemastery";
-import {CHANNEL, CHOICE, createAskFlow} from "./ask.ts";
+import {CHANNEL, CHOICE, createAskFlow, DENY_CAUSE} from "./ask.ts";
 import {createRemoteService} from "./remote-service.ts";
 import {
     builtinAlwaysDirs,
@@ -22,11 +22,14 @@ import type {PathEntry, SensitiveConfig, SensitiveHit} from "./scanner.ts";
 import {PATH_RULE} from "./scanner.ts";
 import {buildEnvSnapshot, buildGateLayers, sanitizeArgsForAudit} from "./approval-audit.ts";
 import {createLearnService, isLearnable, type PolicyInput} from "./learn.ts";
-import {createLlmTidyService} from "./llm-tidy.ts";
+import {createLlmTidyService, commandNameOf} from "./llm-tidy.ts";
 import {createTidyBridge} from "./llm-bridge.ts";
+import {createSecondOpinionService, stableArgsFingerprint} from "./second-opinion.ts";
+import type {SecondOpinionService} from "./second-opinion.ts";
+import {createSecondOpinionTool, SECOND_OPINION_TOOL} from "./second-opinion-tool.ts";
 import type {LearnHitInput} from "./learn.ts";
 import {initSyntaxParsers} from "./shell-syntax.ts";
-import {ensureScopePersisted, rootSessionIdOf, SCOPE, sessionScope, setSessionScope} from "./session-state.ts";
+import {ensureScopePersisted, rootSessionIdOf, SCOPE, scopeKeyOf, sessionScope, setSessionScope} from "./session-state.ts";
 import {parseAllowDirInput} from "./allow-command.ts";
 import {knownSessionIds, pruneOrphanSessionDirs, PRUNE_INTERVAL_MS} from "./session-cleanup.ts";
 import type {ResolveParent, Scope} from "./session-state.ts";
@@ -144,8 +147,34 @@ export const Config = z.object({
     autoApproveSensitive: z.boolean().default(false).volatile(),
     // T39 LLM 整理：可开关；模型 "auto" = 跟随用户当前模型，或 "provider::model" 显式指定。
     llmAssist: z.boolean().default(true).volatile(),
+    /**
+     * **插件级通用模型**（T49 起明确语义）：插件内所有需要模型的功能共用这一份
+     * ——LLM 整理（上面的 `llmAssist`）与超时后的二次复核（下面的
+     * `llmSecondOpinion`）。设置页把它显示为独立的「插件用模型」区块，**不再**
+     * 嵌在「学习与自动整理」分组里。
+     *
+     * **字段名刻意不改**（仍是 `llmModel`）：改名会让老配置里已选的模型变成孤儿
+     * 键，必须写迁移 + 回退兜底才能不丢；本次需求只是"换位置 + 换显示名"，保持
+     * 字段名即零迁移、用户已选模型原样继续生效。新增任何需要大模型的功能都必须
+     * 读这个字段，**不得**再加第二份模型配置。
+     *
+     * `"auto"` = 跟随用户当前模型；`"provider::model"` = 显式指定。
+     */
     llmModel: z.string().default("auto").volatile(),
-    llmReasoningEffort: z.string().default("default").volatile()
+    /** 插件级通用模型的推理等级（`"default"` 或模型支持的档位名）。 */
+    llmReasoningEffort: z.string().default("default").volatile(),
+    /**
+     * T48：**超时拒绝**后的二次审批（默认关闭）。
+     *
+     * 超时（`workspace-only/timeout`）只是"没人应答"的 fail-closed，不是用户表态，
+     * 因此允许 agent 调用 `workspace_only_second_opinion` 请模型复核一次；
+     * 用户明确拒绝（`user-denied`/`user-rejected`）永不进入复核。模型直接复用
+     * 上面的插件级通用模型（`llmModel`/`llmReasoningEffort`），**不新增模型配置**。
+     *
+     * 关闭时该工具不进 agent 可见的工具列表（`ctx.tools.register` 的 `when`），
+     * 且即使被直接调用也立即返回：不发起任何 LLM 请求、不写任何记录。
+     */
+    llmSecondOpinion: z.boolean().default(false).volatile()
 });
 
 /**
@@ -176,6 +205,7 @@ export interface PluginConfigInput {
     readonly llmAssist?: unknown;
     readonly llmModel?: unknown;
     readonly llmReasoningEffort?: unknown;
+    readonly llmSecondOpinion?: unknown;
 }
 
 /** 读取 `.volatile()` 引用（或已是普通值的值）。 */
@@ -301,7 +331,7 @@ function escapesViaRealpath(target: string, root: string): boolean {
  * 它的规则压过上面任何冲突措辞。工具表与 `toolAccessKind` 完全一致（shell 始终
  * 算写），并列出生效的 always 白名单，让模型知道哪些目录永不弹窗。
  */
-function narrationFor(scope: Scope, dirs: unknown): string {
+function narrationFor(scope: Scope, dirs: unknown, secondOpinionOn = false): string {
     const list = Array.isArray(dirs) ? dirs : [];
     const granted = list.length === 0
         // language=markdown
@@ -315,16 +345,22 @@ function narrationFor(scope: Scope, dirs: unknown): string {
     const never = " Rules that never relax: sensitive files (`*.env`, `*.pem`, `*.key`, …) ask even INSIDE the workspace; deny (`never-allow`) rules beat every scope and whitelist entry and cannot be granted. An unanswered card or a timeout DENIES the call (fail closed). Do not try to bypass this gate with `sandbox_permissions` — it is skipped only when the official escalation prompt is guaranteed to appear; a repeated or identical escalation request still hits this card. When a card appears, wait for the user's decision: never guess its outcome, never retry a denied call unchanged, and if this scope forbids access you need, state the limitation to the user instead of fighting the gate.";
     // language=markdown
     const always = ` Always-allowed directories (granted WITHOUT a prompt): ${granted}.`;
+    // T48：开关开启时才叙述二次审批通道（关闭时工具根本不可见，叙述只会误导）。
+    // 措辞刻意把"用户拒绝不可翻案"写死：模型看得见这条规则，才不会拿它当重试借口。
+    // language=markdown
+    const secondOpinion = secondOpinionOn
+        ? ` A call denied by TIMEOUT (\`info.code = workspace-only/timeout\`, meaning nobody answered) may be escalated once through \`${SECOND_OPINION_TOOL}\`: a model reviews exactly that call and may grant a single retry, valid once within 5 minutes. A call the user denied (\`workspace-only/user-denied\`) or rejected (\`workspace-only/user-rejected\`) can NEVER be escalated — ask the user instead. Sensitive files are excluded from that review as well.`
+        : "";
     if (scope === SCOPE.outsideWrite) {
         // language=markdown
         return `${override} Scope: 完全放开 (\`fully released\`): file access outside the session workspace runs WITHOUT the Workspace Only prompt for every tool — the user released this session. Sensitive files (\`*.env\`, \`*.pem\`, \`*.key\`, …) still ask in every case, and deny (\`never-allow\`) rules still block.`;
     }
     if (scope === SCOPE.outsideRead) {
         // language=markdown
-        return `${override} Scope: 工作区外只读 (\`outside-read\`): READ-only tools (\`read\`, \`read_image\`, \`glob\`, \`grep\`) may freely READ outside-workspace paths; write and edit still ask before touching an outside path. Command-line tools (\`bash\`, \`pwsh\`) always count as WRITES — command text cannot be told apart statically, so ANY outside path inside a shell command asks the user even when the command only reads. Any other tool counts as a write too.${always}${never}`;
+        return `${override} Scope: 工作区外只读 (\`outside-read\`): READ-only tools (\`read\`, \`read_image\`, \`glob\`, \`grep\`) may freely READ outside-workspace paths; write and edit still ask before touching an outside path. Command-line tools (\`bash\`, \`pwsh\`) always count as WRITES — command text cannot be told apart statically, so ANY outside path inside a shell command asks the user even when the command only reads. Any other tool counts as a write too.${always}${never}${secondOpinion}`;
     }
     // language=markdown
-    return `${override} Scope: 仅工作区内 (\`workspace-only\`): every file access OUTSIDE the session workspace asks the user on a three-choice card (\`allow once\` / \`always allow this directory\` / \`deny\`) — in every sandbox mode, and even when the approval policy is never. Inside the workspace runs normally except sensitive files.${always}${never}`;
+    return `${override} Scope: 仅工作区内 (\`workspace-only\`): every file access OUTSIDE the session workspace asks the user on a three-choice card (\`allow once\` / \`always allow this directory\` / \`deny\`) — in every sandbox mode, and even when the approval policy is never. Inside the workspace runs normally except sensitive files.${always}${never}${secondOpinion}`;
 }
 
 /** 白名单条目解析结果：`kind` 是匹配与去重键的判别依据。 */
@@ -589,6 +625,15 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
     // 自己的日志上。
     const resolveParent: ResolveParent = (id) => resolveSession(ctx, id);
 
+    /**
+     * T48：超时后的二次审批开关（`llmSecondOpinion` ∧ 主开关 `enabled`）。
+     *
+     * 定义在叙述注册**之前**：叙述文案要在每步组装 prompt 时读它（延迟求值，
+     * 但把声明提前能避免任何"块作用域求值时序"的隐式假设）。关闭时：
+     * 工具不进 agent 可见工具列表、叙述不提这个通道、门禁不登记也不消费令牌。
+     */
+    const secondOpinionOn = (): boolean => isEnabled() && readVolatile(config.llmSecondOpinion) === true;
+
     // 叙述（任务 T14）：模型必须知道门禁生效且压过平台自己的 sandbox/approval
     // 条款、哪些工具在本会话档位下算读或写，以及哪些目录永不弹窗。
     ctx.systemPrompt.context({
@@ -600,7 +645,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             const session = context.agent?.session;
             if (session === void 0 || !isEnabled()) return "";
             const scope = sessionScope(session, resolveParent);
-            return narrationFor(scope, activeAlwaysDirs(session));
+            return narrationFor(scope, activeAlwaysDirs(session), secondOpinionOn());
         }
     });
 
@@ -664,6 +709,49 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
     tidyTimer.unref();
     ctx.effect(() => () => clearInterval(tidyTimer), "workspace-only: llm tidy");
 
+    /**
+     * T48：超时后的二次审批。**模型复用上面的插件级通用模型**（同一 `tidyBridge`
+     * 与同一 `llmModel`/`llmReasoningEffort` 字段），不新建模型配置。
+     *
+     * 开关是 `llmSecondOpinion` ∧ 主开关 `enabled`（`secondOpinionOn`，声明在
+     * 叙述注册之前）：门禁整个关掉时，二次审批没有意义（连审批都不会发生），
+     * 一并失效。开关关闭时工具不进 agent 可见工具列表（下面的 `when`），且工具
+     * `execute()` 第一条语句就返回（零 LLM、零写库）。
+     */
+    const secondOpinion: SecondOpinionService = createSecondOpinionService({
+        db: () => learnService.db,
+        ready: learnService.ready,
+        askModel: tidyBridge.askModel,
+        resolveDefaultModel: tidyBridge.resolveDefaultModel
+    }, {
+        enabled: secondOpinionOn,
+        model: () => {
+            const value = readVolatile(config.llmModel);
+            return typeof value === "string" && value.length > 0 ? value : "auto";
+        },
+        reasoningEffort: () => {
+            const value = readVolatile(config.llmReasoningEffort);
+            return typeof value === "string" && value.length > 0 ? value : "default";
+        }
+    });
+    // 工具注册：`when` 是"开关关闭时对 agent 不可见"的实现点（false 时既不进
+    // schema 投影、也不进分发）。`ctx.tools` 是注入服务（`inject` 已含 `tools`）。
+    //
+    // 注册失败（极简 composition 上 tools 服务缺席/形状不同）必须**只**让二次
+    // 审批不可用，绝不能让 apply 抛出——那会让整个门禁失效（fail-open）。因此
+    // 这里 catch 后降级：工具不存在 == 功能不可用，门禁照旧 fail-closed。
+    try {
+        ctx.tools.register(createSecondOpinionTool({
+            enabled: secondOpinionOn,
+            service: secondOpinion,
+            // 令牌与拒绝登记都绑会话血缘根：主会话及其子代理共享，不同主会话隔离
+            //（与 T20 白名单/档位同一作用域语义）。
+            resolveRoot: (session) => rootSessionIdOf(session as Session | undefined, resolveParent) ?? ""
+        }), {when: () => secondOpinionOn()});
+    } catch (error) {
+        console.warn("[workspace-only] second-opinion tool registration failed; the gate is unaffected", error);
+    }
+
     // 语法层预热（T35）：tree-sitter wasm 异步加载，就绪前扫描自动走词法
     // 回落；失败永久回落（保守方向），这里只负责尽早热身。
     void initSyntaxParsers();
@@ -678,8 +766,9 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         },
         // 任务 T2：新白名单条目批量放行匹配的待决 ask。
         // 任务 T20：回调携带待决项的会话对象，会话级条目只在自己的主会话
-        //（血缘根）下匹配。
+        //（血缘根）下匹配；批量放行同样按血缘根跨子代理匹配（白名单是共享的）。
         isAlwaysAllowed: (path, session) => alwaysAllows(path, session),
+        resolveRoot: (sessionId) => rootSessionIdOf(resolveSession(ctx, sessionId) ?? sessionId, resolveParent),
         // 任务 T12：敏感 pattern 已持久化的排队 ask 不弹卡片直接结算
         // （pattern 维度，绝不是目录）。
         isPatternAllowed: (pattern) => stringList(config.sensitiveAlways, []).includes(pattern),
@@ -719,7 +808,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         // `outside-write`（完全放开）放行所有工作区外读写，`outside-read`（工作区外只读）
         // 放行纯读取工具的工作区外读。敏感文件询问（任务 T4）在所有档位都会触发 ——
         // 两个维度正交（上面的 deny 规则压过它们全部）。
-        ensureScopePersisted(session);
+        ensureScopePersisted(session, resolveParent);
         const scope = sessionScope(session, resolveParent);
         if (!isEnabled()) return next();
         const outsideReadsPass = scope === SCOPE.outsideWrite || (scope === SCOPE.outsideRead && toolAccessKind(exec.name) === "read");
@@ -760,6 +849,78 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         if (outside.length === 0 && sensitive.length === 0) return next();
         const reason = [...outside.slice(0, 1), ...sensitive.slice(0, 1)].map((entry) => entry.reason).join("；");
         if (exec.agent === void 0) return {kind: "deny", reason: `[workspace-only] ${reason}`, info: {code: "workspace-only/no-agent"}};
+        // T48：一次性放行令牌（超时拒绝后经模型复核通过）。
+        //
+        // 语义严格等于"用户在卡片上点了仅此一次"：只放行**这一次**同一调用
+        // （工具名 + 参数指纹 + 会话血缘根三重绑定，消费即失效），不写白名单、
+        // 不写 pattern、不进学习样本。敏感目标**永不**消费令牌（模型无权代用户
+        // 确认敏感文件），命中敏感时令牌留着继续有效，等真正的非敏感重试。
+        //
+        // 必须在按目标分组之前判定：令牌放行是整次调用的裁决，逐目标弹窗不适用。
+        if (secondOpinionOn() && sensitive.length === 0) {
+            const tokenRoot = rootSessionIdOf(session, resolveParent) ?? session?.id ?? "";
+            if (tokenRoot !== "" && secondOpinion.consume({
+                rootId: tokenRoot,
+                tool: exec.name,
+                fingerprint: stableArgsFingerprint(args),
+                sensitiveHit: false
+            })) {
+                try {
+                    // 审计照记（一行 `llm-approved`，channel 区分于用户表态），
+                    // 但**不**调 learnService.record/recordPolicy —— 模型代批不是
+                    // 用户表态，回流训练等于让模型给自己发正样本（自我强化）。
+                    learnService.recordApproval({
+                        at: gateStartedAt,
+                        tool: exec.name,
+                        command: typeof args.command === "string" ? args.command : "",
+                        commandName: outside.map((entry) => (entry.shapeSig ?? "").split("|")[1] ?? "").find((name) => name !== "") ?? (typeof args.command === "string" ? commandNameOf(args.command) : ""),
+                        dir: directoryOf(outside[0]?.path ?? sensitive[0]?.path ?? ""),
+                        reason,
+                        targets: JSON.stringify([...outside, ...sensitive].map((entry) => entry.path).slice(0, 16)),
+                        sensitive: false,
+                        verdict: "llm-approved",
+                        channel: CHANNEL.llmSecondOpinion,
+                        ms: Date.now() - gateStartedAt,
+                        sessionId: session?.id ?? "",
+                        token: outside[0]?.path ?? "",
+                        shapeSig: outside[0]?.shapeSig ?? "",
+                        hitReason: "outside",
+                        hitRule: outside[0]?.rule ?? "",
+                        scanSource: outside[0]?.scanSource ?? "",
+                        gateLayers: buildGateLayers({
+                            scope,
+                            enabled: true,
+                            genericScan,
+                            realpathCheck: recheckRealpath,
+                            whitelisted: false,
+                            outsideReadsPass,
+                            learnedExempt: false,
+                            autoApprove: false,
+                            sensitive: false,
+                            autoApproveSensitive: readVolatile(config.autoApproveSensitive) === true
+                        }),
+                        toolArgs: sanitizeArgsForAudit(args),
+                        root,
+                        dialect: typeof args.command === "string" ? (exec.name === "pwsh" ? "pwsh" : exec.name === "bash" ? "bash" : "") : "",
+                        envSnapshot: buildEnvSnapshot({
+                            config: {
+                                scanAllTools: readVolatile(config.scanAllTools) === true,
+                                realpathCheck: recheckRealpath,
+                                learnFromDecisions: readVolatile(config.learnFromDecisions) === true,
+                                autoApproveFromHistory: readVolatile(config.autoApproveFromHistory) === true,
+                                autoApproveSensitive: readVolatile(config.autoApproveSensitive) === true,
+                                llmSecondOpinion: true
+                            }
+                        }),
+                        denyCause: "",
+                        code: ""
+                    });
+                } catch (error) {
+                    console.warn("[workspace-only] second-opinion audit failed (gate unaffected)", error);
+                }
+                return next();
+            }
+        }
         // 逐目标审批（每个命中目标独立卡片、独立裁决）：按目标（path）分组 ——
         // 同一路径的多个命中条目（candidates 双面/词级+INTERIOR 重复）共享一次裁决。
         // 任一目标拒绝/超时 → 整个调用 fail-closed 拒绝（命令是原子的，放行一半
@@ -954,10 +1115,79 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                     : cause === "no-channel" ? "no approval channel is available (fail-closed)"
                         : cause === "cancelled" ? "the call was cancelled before approval"
                             : "the user denied this call";
+            // T48：拒绝登记的维护（只对 agent 调用的超时拒绝发放二次审批资格）。
+            //
+            // 两个方向都要写，方向锁在这里落地：
+            // - `timeout` 且非敏感 → **登记**，agent 拿到 workspace-only/timeout 后
+            //   可以调 `workspace_only_second_opinion` 请求复核；
+            // - 用户明确拒绝（user-denied/user-rejected）→ **清除**同指纹的旧登记。
+            //   否则"先超时登记、用户随后在迟到卡片上点了拒绝"会留下一条仍可被
+            //   模型翻案的超时登记 —— 那等于用模型覆盖用户意志，方向锁失效。
+            try {
+                const registerRoot = rootSessionIdOf(session, resolveParent) ?? session?.id ?? "";
+                const fingerprint = stableArgsFingerprint(args);
+                // 只要本次调用**含任一敏感目标**就不登记：敏感面必须用户本人确认，
+                // 不能因为另一个非敏感目标超时就把整次调用交给模型复核。
+                const callSensitive = sensitive.length > 0 || entrySensitive;
+                if (registerRoot !== "" && fingerprint !== "") {
+                    if (cause === DENY_CAUSE.timeout && !callSensitive) {
+                        secondOpinion.remember({
+                            rootId: registerRoot,
+                            sessionId: session?.id ?? "",
+                            tool: exec.name,
+                            args,
+                            reason: entryReason,
+                            targets: [path],
+                            sensitive: false,
+                            denyCause: cause,
+                            denyCode: `workspace-only/${cause}`
+                        });
+                    } else if (cause === DENY_CAUSE.userDenied || cause === DENY_CAUSE.userRejected) {
+                        secondOpinion.forget({rootId: registerRoot, tool: exec.name, fingerprint});
+                    }
+                }
+            } catch (error) {
+                // 登记失败只影响"能否二次审批"，绝不影响门禁本身的拒绝方向。
+                console.warn("[workspace-only] second-opinion registration failed (gate unaffected)", error);
+            }
             return {kind: "deny", reason: `[workspace-only] ${entryReason} — ${denyText}`, info: {code: `workspace-only/${cause}`}};
         }
         return next();
     });
+
+    /**
+     * 跨窗口同步（档位）：把「某个血缘根的新档位」推给全部已连接客户端。
+     *
+     * 走与 ask/askDone **同一条**已放行的转发事件（`settings/document-updated`，
+     * `ask.ts` 的 notify 与 `index.tsx` 的订阅都在用它），不新增通道、不新增
+     * Remote 端点、不动 wire 契约（`remote-service.ts` 的 `REMOTE_WIRES` 不变）。
+     * 档位写的是 `plugin:` 记录而不是 Config，所以平台的 namespace 失效事件
+     * 不会因为这次修改而到达——必须显式广播，否则其它窗口停留在旧档位。
+     *
+     * 广播失败只影响其它窗口的即时刷新（各自下一次 `load()` 仍会拉到正确值），
+     * 绝不影响已落地的档位本身。
+     */
+    const emitScopeChanged = (rootId: string, scope: Scope): void => {
+        try {
+            ctx.emit("settings/document-updated", "workspace-only", {
+                scopeChanged: {rootId, scope}
+            });
+        } catch {
+            // 通知丢了最多让其它窗口晚一步刷新。
+        }
+    };
+
+    /**
+     * 跨窗口同步（白名单）：会话级/全局条目增删后让其它窗口的白名单视图刷新。
+     * 与档位广播同一通道、同一失败方向。
+     */
+    const emitListsChanged = (): void => {
+        try {
+            ctx.emit("settings/document-updated", "workspace-only", {listsChanged: true});
+        } catch {
+            // 同上。
+        }
+    };
 
     // 面向客户端的管理表面（任务 B 与 D）：白名单条目、最近 ask，以及按会话的旁路开关。
     createRemoteService(ctx, {
@@ -989,20 +1219,39 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             };
         },
         setScope(sessionId, scope) {
+            // 档位的作用域是血缘根（`session-state.ts` 的 `scopeKeyOf`）：主代理
+            // 窗口与任一子代理窗口改的是同一条记录、同一个实时值。`session` 优先
+            // 用 Session 对象（血缘行走要 header）；解析不到时裸 id 只影响实时值，
+            // 绝不写到别的会话上。
             const session = resolveSession(ctx, sessionId);
-            const applied = setSessionScope(session ?? sessionId, scope);
-            return {scope: applied};
+            const applied = setSessionScope(session ?? sessionId, scope, resolveParent);
+            const rootId = session === void 0 ? (scopeKeyOf(sessionId, resolveParent) ?? sessionId) : (scopeKeyOf(session, resolveParent) ?? session.id);
+            // 跨窗口同步：广播走与 ask/askDone 同一条已放行的转发事件
+            //（`settings/document-updated`），所有已连接客户端据此刷新档位，
+            // 而不是只有发起修改的那个窗口自己 `refreshRemote()`。
+            emitScopeChanged(rootId, applied);
+            return {scope: applied, rootId};
         },
         addAlways: (dir, sessionId) => {
-            // 会话级授权（ask 卡片、会话页）：条目绑授权会话的血缘根（显式 id，
-            // 否则取第一个活跃会话），写进会话白名单文件（T25）。解析不到会话
-            // 则降级为全局条目（写 Config）。
-            const session = resolveSession(ctx, sessionId) ?? liveSessions(ctx)[0];
-            return allowAlways(dir, session).then(() => ({always: mergedAlwaysList()}));
+            // 会话级授权（ask 卡片、会话页）：条目绑授权会话的血缘根，写进会话
+            // 白名单文件（T25）。**解析不到会话时降级为全局条目（写 Config）**——
+            // 绝不回落到「第一个活跃会话」：那会把授权写进另一个主会话的
+            // whitelist（既不放行当前会话、又放宽了无关会话）。
+            const session = resolveSession(ctx, sessionId);
+            return allowAlways(dir, session).then((where) => {
+                emitListsChanged();
+                return {always: mergedAlwaysList(), scope: where};
+            });
         },
         // 全局授权（设置页）：纯字符串条目，写 Config，处处生效。
-        addGlobalAlways: (dir) => allowAlways(dir).then(() => ({always: mergedAlwaysList()})),
-        removeAlways: (entry) => removeAlways(entry).then(() => ({always: mergedAlwaysList()})),
+        addGlobalAlways: (dir) => allowAlways(dir).then(() => {
+            emitListsChanged();
+            return {always: mergedAlwaysList()};
+        }),
+        removeAlways: (entry) => removeAlways(entry).then(() => {
+            emitListsChanged();
+            return {always: mergedAlwaysList()};
+        }),
         addDeny: (entry) => addDeny(entry).then(() => ({deny: denyList()})),
         removeDeny: (entry) => removeDeny(entry).then(() => ({deny: denyList()})),
         learnedFeatures: () => ({features: learnService.features()}),
@@ -1027,6 +1276,11 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         removeLlmGroupRule: (id) => ({
             removed: learnService.db.removeGroupRule(String(id)),
             rules: learnService.db.groupRules()
+        }),
+        // T48：二次审批审计（每次 agent 调用一行：提示词原文、模型返回、判定、耗时、异常）。
+        // 只读、只给开发者定位误判；不参与任何判定。
+        secondOpinionEvents: (limit) => ({
+            events: learnService.db.secondOpinionEvents(typeof limit === "number" && Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 50)
         }),
         clearRecent() {
             recentAsks.length = 0;

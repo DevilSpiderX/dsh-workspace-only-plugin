@@ -68,7 +68,8 @@ export const REMOTE_WIRES = Object.freeze({
     runLlmTidy: Object.freeze([]),
     llmTidyRuns: Object.freeze(["limit"]),
     llmGroupRules: Object.freeze([]),
-    removeLlmGroupRule: Object.freeze(["id"])
+    removeLlmGroupRule: Object.freeze(["id"]),
+    secondOpinionEvents: Object.freeze(["limit"])
 } as const);
 
 /** 暴露给 `ctx.remote.workspaceOnly.*` / `workspaceOnly/*` RPC 的 Remote 方法名。 */
@@ -123,6 +124,8 @@ export interface WorkspaceOnlyHooks {
     llmGroupRules(): unknown;
     /** T45：删除一条组规则（该组不再提供先验与 deny 传染）。 */
     removeLlmGroupRule(id: string): unknown;
+    /** T48：二次审批审计（最近 limit 行：提示词原文、模型返回、判定、耗时、异常）。 */
+    secondOpinionEvents(limit: number): unknown;
 }
 
 /** `bindTypertRemote` 产出的冻结 binding（形状按 `dsh-typert-protocol` 字面复刻）。 */
@@ -248,6 +251,11 @@ const WorkspaceOnlyRemoteService = class extends Service {
 
     async removeLlmGroupRule(id: string): Promise<unknown> {
         return this.hooks.removeLlmGroupRule(id);
+    }
+
+    /** T48：二次审批审计（每次 agent 调用一行，供开发者定位误判）。 */
+    async secondOpinionEvents(limit: number): Promise<unknown> {
+        return this.hooks.secondOpinionEvents(limit);
     }
 };
 

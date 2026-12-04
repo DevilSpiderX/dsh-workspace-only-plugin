@@ -1,6 +1,6 @@
 {
   "name": "dsh-workspace-only-plugin",
-  "version": "0.3.5",
+  "version": "0.3.6-beta.2",
   "description": "Workspace Only switch for DeepSeek Harness: confine file access of every sandbox mode to the session workspace, with a three-choice gate, an always-whitelist, and per-session bypass",
   "type": "module",
   "main": "./lib/index.js",
@@ -44,6 +44,7 @@
     "test": "node --test \"tests/*.test.ts\"",
     "verify-scanner": "node scripts/verify-scanner.ts",
     "verify-allow-command": "node scripts/verify-allow-command.ts",
+    "verify-second-opinion": "node scripts/verify-second-opinion.ts",
     "check-compat": "node scripts/check-compat.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build -c vite.host.config.ts && vite build -c vite.client.config.ts",
