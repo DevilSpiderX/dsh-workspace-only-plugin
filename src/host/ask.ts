@@ -146,6 +146,12 @@ export interface AskFlowOptions {
     isPatternAllowed?: ((pattern: string) => boolean | undefined) | undefined;
     fastDenyMs?: (() => number | undefined) | undefined;
     notify?: ((payload: unknown) => void) | undefined;
+    /**
+     * 会话 id → 血缘根 id（T20 语义，由 index 注入）。会话级白名单绑血缘根，
+     * 因此批量放行（一次「总是允许该目录」结算已排队、且已被覆盖的 ask）也按
+     * 血缘根跨子代理匹配。缺席时退回精确会话 id 比较（收紧方向）。
+     */
+    resolveRoot?: ((sessionId: string) => string | undefined) | undefined;
 }
 
 /** 推给客户端的 ask 载荷（`settings/document-updated` 的 `ask` 部分，客户端契约）。 */
@@ -233,7 +239,8 @@ export function createAskFlow({
                                   isAlwaysAllowed,
                                   isPatternAllowed,
                                   fastDenyMs,
-                                  notify
+                                  notify,
+                                  resolveRoot
                               }: AskFlowOptions) {
     const pending = new Map<string, PendingEntry>();
     // 任务 T12：composer 的 pending-interaction 投影每会话只保留一个 interaction
@@ -270,13 +277,24 @@ export function createAskFlow({
      * 已被这条新白名单条目覆盖的待决 ask —— 这些调用直接放行，不再排队出卡片。
      * 未匹配的待决项（别的目录、别的会话）继续等各自的决策。
      *
+     * 会话级白名单的作用域是**血缘根**（主会话及其全部子代理共享条目，T20），
+     * 因此批量放行也按血缘根匹配：子代理点「总是允许」后，主代理与兄弟子代理
+     * 已排队、且已被新条目覆盖的 ask 一并结算。`resolveRoot` 缺席时退回精确
+     * 会话 id 比较（收紧方向：宁可少放行、多问一次）。
+     *
      * @returns 放行的待决数量。
      */
     function releaseMatching(sessionId: string | undefined): number {
         if (typeof sessionId !== "string" || sessionId === "" || typeof isAlwaysAllowed !== "function") return 0;
+        const grantedRoot = typeof resolveRoot === "function" ? resolveRoot(sessionId) : sessionId;
         let released = 0;
         for (const [requestId, entry] of [...pending.entries()]) {
-            if (entry.sessionId !== sessionId) continue;
+            if (entry.sessionId !== sessionId) {
+                // 别的会话：只有同血缘根（共享白名单）才继续参与匹配。
+                if (grantedRoot === "" || typeof entry.sessionId !== "string") continue;
+                const entryRoot = typeof resolveRoot === "function" ? resolveRoot(entry.sessionId) : entry.sessionId;
+                if (entryRoot !== grantedRoot) continue;
+            }
             const targets = Array.isArray(entry.targets) ? entry.targets : [];
             // 任务 T20：会话对象随待决项一起携带，会话级条目只在自己的主会话
             //（血缘根）下匹配。

@@ -203,7 +203,26 @@ export function WorkspaceOnlySection(
     const deny = state.deny ?? [];
     const recent = state.recent ?? [];
     const sessions = state.sessions ?? [];
-    const widened = sessions.filter((session) => session.scope !== "workspace");
+    // 档位作用域是血缘根：主代理与它全部子代理同值，所以这里按 rootId 去重，
+    // 一个血缘只列一行；取消也写回该血缘的根 id（写入本来就落在根上）。
+    // 旧快照没有 rootId 的条目按自身 id 参与去重（向后兼容）。
+    const widenedRoots: Array<{id: string; label: string; scope: string}> = (() => {
+        const seen = new Set<string>();
+        const rows: Array<{id: string; label: string; scope: string}> = [];
+        for (const session of sessions) {
+            if (session.scope === "workspace") continue;
+            const key = typeof session.rootId === "string" && session.rootId !== "" ? session.rootId : session.id;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const rootRow = sessions.find((entry) => entry.id === key) ?? session;
+            rows.push({
+                id: key,
+                label: (rootRow.cwd || "").trim() !== "" ? String(rootRow.cwd) : key,
+                scope: session.scope
+            });
+        }
+        return rows;
+    })();
     const scopeLabel = (scope: string): string => {
         const option = SCOPE_OPTIONS.find((item) => item.id === scope);
         return option === void 0 ? String(scope) : t(option.labelKey);
@@ -395,19 +414,19 @@ export function WorkspaceOnlySection(
                         ))}
                     </div>
                 )}
-                {widened.length === 0 ? null : (
+                {widenedRoots.length === 0 ? null : (
                     <div className={entryRowCss.list}>
                         <div className={css.title}>{t("session.title")}</div>
-                        {widened.map((session) => (
-                            <div className={entryRowCss.item} key={session.id}>
-                                <span className={entryRowCss.path} title={session.id}>{session.cwd || session.id}</span>
-                                <span className={css.badge}>{scopeLabel(session.scope)}</span>
+                        {widenedRoots.map((entry) => (
+                            <div className={entryRowCss.item} key={entry.id}>
+                                <span className={entryRowCss.path} title={entry.id}>{entry.label}</span>
+                                <span className={css.badge}>{scopeLabel(entry.scope)}</span>
                                 <button
                                     type="button"
                                     className={entryRowCss.mini}
                                     disabled={busy}
                                     onClick={() => {
-                                        setScope(session.id, "workspace");
+                                        setScope(entry.id, "workspace");
                                     }}
                                 >
                                     {t("session.cancel")}

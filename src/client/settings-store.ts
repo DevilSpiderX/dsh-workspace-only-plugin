@@ -336,11 +336,34 @@ const WorkspaceOnlySettingsController = class {
     /** 任务 D：设置某个会话的访问档位（workspace / outside-read / outside-write）。 */
     async setScope(sessionId: string, scope: string): Promise<void> {
         try {
-            this.unwrap(await this.call("setScope", {sessionId, scope}));
+            const result = this.unwrap(await this.call("setScope", {sessionId, scope})) as {scope?: unknown; rootId?: unknown} | undefined;
+            // 乐观落地：Host 返回的 rootId/生效档位立即写进快照，事件/重拉到达前
+            // 按钮回显就不会闪回旧档位（档位作用域是血缘根，全血缘同值）。
+            if (result !== void 0 && typeof result.rootId === "string" && typeof result.scope === "string") {
+                this.applyScope(result.rootId, result.scope);
+            }
             await this.refreshRemote();
         } catch (error) {
             this.fail(error);
         }
+    }
+
+    /**
+     * 跨窗口同步（档位）：把某个**血缘根**的新档位直接落到快照。
+     *
+     * 档位的作用域是血缘根（Host 侧 `session-state.ts` 的 `scopeKeyOf`），所以
+     * 主代理与它所有子代理的条目必须一起改——任何窗口改档位后，Host 广播
+     * `settings/document-updated` 的 `scopeChanged`，这里据此一次性更新，不等
+     * 远端重拉（重拉仍在后台兜底）。
+     */
+    applyScope(rootId: string, scope: string): void {
+        if (typeof rootId !== "string" || rootId === "" || typeof scope !== "string") return;
+        this.store.update((state) => {
+            const sessions = state.sessions ?? [];
+            const next = sessions.map((entry) => entry.id === rootId || entry.rootId === rootId ? {...entry, scope} : entry);
+            // 整替返回新数组：`update` 的浅草稿对数组不安全（AGENTS.md 契约）。
+            state.sessions = next;
+        });
     }
 
     /** 任务 T39：写回学习层 Config 字段（LLM 整理开关/模型/推理等级）。 */

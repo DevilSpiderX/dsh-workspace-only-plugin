@@ -26,7 +26,12 @@ export function WorkspaceOnlyScopeSelect({useWorkspaceOnly, sessionId, setScope,
     useEffect(() => {
         load();
     }, [load]);
-    const session = (state.sessions ?? []).find((entry) => entry.id === sessionId);
+    // 档位的作用域是血缘根（Host 侧 `session-state.ts` 的 `scopeKeyOf`）：主代理
+    // 与它所有子代理同值。先按会话 id 找条目；子代理尚未进管理快照时按 rootId
+    // 反查（同血缘的任一条目即当前值），最后才退回最严档——不能因为快照没就位
+    // 就把已放宽的会话显示成「仅工作区内」。
+    const session = (state.sessions ?? []).find((entry) => entry.id === sessionId)
+        ?? (state.sessions ?? []).find((entry) => typeof entry.rootId === "string" && entry.rootId === sessionId);
     const scope = session?.scope ?? "workspace";
     // 全局开关关闭或未打开会话时隐藏：没有门禁，会话档位无事可做。
     if (state.status === "unavailable" || state.enabled !== true || sessionId === void 0) return null;
