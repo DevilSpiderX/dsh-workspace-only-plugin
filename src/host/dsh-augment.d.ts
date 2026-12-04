@@ -68,6 +68,34 @@ export interface LlmModelSelection {
     readonly reasoningEffort?: string | undefined;
 }
 
+/**
+ * 工具定义的最小形状（字面复刻 `dsh-tools` 的 `ToolDefinition` 的注册面，T48）。
+ *
+ * 只声明 `register()` 会校验的字段：`name` / `description` / `parameters` 与
+ * `output {schema, render}`，外加执行入口。`dsh-tools` 刻意不 import（缺该包的
+ * composition 上本插件仍要能加载），因此这里按最小面收窄。
+ */
+export interface ToolsRegistrationDefinition {
+    readonly name: string;
+    readonly description: string;
+    readonly parameters: Record<string, unknown>;
+    readonly output: {
+        readonly schema: Record<string, unknown>;
+        render(args: unknown, value: unknown): Array<{readonly type: "text"; readonly text: string}>;
+    };
+    execute(args: unknown, exec: unknown): Promise<unknown>;
+    isConcurrencySafe?(args: unknown): boolean;
+}
+
+/**
+ * 注册选项（`ToolRegistrationOptions` 的最小复刻，T48）：`when` 决定该工具是否
+ * 参与本步——false 时**既不进 schema 投影也不进分发**，正是"开关关闭时工具对
+ * agent 不可见"的实现点。
+ */
+export interface ToolsRegistrationOptions {
+    readonly when?: ((context: unknown) => boolean | Promise<boolean>) | undefined;
+}
+
 declare module "@deepseek-ai/cordis" {
     interface Events {
         /** 转发事件白名单上的 `settings/document-updated`（携带 ask 载荷 / askDone 撤卡）。 */
@@ -105,5 +133,14 @@ declare module "@deepseek-ai/cordis" {
         agentDefaultModel?: {
             currentSelection(): LlmModelSelection | undefined;
         } | undefined;
+        /**
+         * 工具注册表（`dsh-tools` 的注入服务，T48 二次审批工具用）。
+         *
+         * 只在需要注册工具时声明最小面：`register()` 的可用性由 `inject` 里的
+         * `tools` 保证（本插件已 inject），因此这里用必有成员而不是可选。
+         */
+        tools: {
+            register(definition: ToolsRegistrationDefinition, options?: ToolsRegistrationOptions): () => void;
+        };
     }
 }

@@ -170,7 +170,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migrator.connect();
     const status = await migrator.status();
     await migrator.disconnect();
-    check("migration history recorded in _migrations", status.length === 5 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics", JSON.stringify(status));
+    check("migration history recorded in _migrations", status.length === 6 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion", JSON.stringify(status));
 }
 
 // --- T47：0005 迁移**可回滚**（down 真的把 12 列删掉，up 又能加回来） ---
@@ -192,8 +192,23 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("0005 adds all 12 diagnostic columns (T47)", DIAG.every((name) => after.includes(name)), JSON.stringify(after));
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    const rolled = await migrator.down({step: 1});
+    // 先回滚最新一条（T48 的 0006：二次审批审计表），再回滚 0005 的诊断列。
+    const rolledT48 = await migrator.down({step: 1});
     await migrator.disconnect();
+    const tableCount = (): number => {
+        const db = new DatabaseSync(dbPath, {readOnly: true});
+        try {
+            const row = db.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'second_opinion_events'").get() as {n: number};
+            return row.n;
+        } finally {
+            db.close();
+        }
+    };
+    check("0006 down drops the second-opinion audit table (T48)", rolledT48 === 1 && tableCount() === 0, String(tableCount()));
+    const migrator5 = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
+    await migrator5.connect();
+    const rolled = await migrator5.down({step: 1});
+    await migrator5.disconnect();
     const rolledColumns = columns();
     check("0005 down removes every diagnostic column (T47)", rolled === 1 && DIAG.every((name) => !rolledColumns.includes(name)), JSON.stringify(rolledColumns));
     check("0005 down keeps the decision columns (T47)", ["id", "verdict", "channel", "ms", "command_name"].every((name) => rolledColumns.includes(name)), JSON.stringify(rolledColumns));
@@ -202,6 +217,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migratorUp.up();
     await migratorUp.disconnect();
     check("0005 re-applies after a rollback (T47)", DIAG.every((name) => columns().includes(name)), JSON.stringify(columns()));
+    check("0006 re-applies after a rollback (T48)", tableCount() === 1, String(tableCount()));
 }
 
 // --- 五段签名：新旧异键隔离 + 方向锁（abs-path/硬路径不可学）+ 逐签名归纳 ---
@@ -449,7 +465,9 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
 {
     const source = readFileSync(fileURLToPath(new URL("../src/host/index.ts", import.meta.url)), "utf8");
     const calls = source.match(/recordApproval\(\{[\s\S]*?\}\)/gu) ?? [];
-    check("index.ts 两处 recordApproval 都带 commandName（T45）", calls.length === 2 && calls.every((call) => /commandName\s*:/u.test(call)), `${calls.length} calls`);
+    // T48 起多了一处（模型二次审批放行 `verdict: "llm-approved"` 的审计行），
+    // 但"每处都必须落 K1 同源命令名"这条不变。
+    check("index.ts 每处 recordApproval 都带 commandName（T45/T48）", calls.length >= 2 && calls.every((call) => /commandName\s*:/u.test(call)), `${calls.length} calls`);
 }
 
 // --- T43 装配看守：整理服务必须拿到**取值函数**而不是库对象快照 ---

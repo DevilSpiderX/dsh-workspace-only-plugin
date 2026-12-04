@@ -379,7 +379,9 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                 const samples: TidySample[] = [];
                 let droppedSamples = 0;
                 for (const event of opened.db.searchApprovals("", TIDY_EVENT_LIMIT)) {
-                    if (event.verdict === "auto-approved") continue;
+                    // `auto-approved`（学习产物）与 `llm-approved`（T48 模型二次审批放行）
+                    // 都不是用户表态：剔除，防模型整理自己产出的样本（自我强化）。
+                    if (event.verdict === "auto-approved" || event.verdict === "llm-approved") continue;
                     if (!looksLikeDir(event.dir)) {
                         droppedSamples += 1;
                         continue;

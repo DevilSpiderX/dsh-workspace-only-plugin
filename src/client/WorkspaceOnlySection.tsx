@@ -209,7 +209,7 @@ export function WorkspaceOnlySection(
         return option === void 0 ? String(scope) : t(option.labelKey);
     };
     // 任务 T39：学习层配置的展示值（旧宿主缺字段时取默认）。
-    const learn = state.learnConfig ?? {autoApproveFromHistory: true, llmAssist: true, llmModel: "auto", llmReasoningEffort: "default"};
+    const learn = state.learnConfig ?? {autoApproveFromHistory: true, llmAssist: true, llmModel: "auto", llmReasoningEffort: "default", llmSecondOpinion: false};
     // 任务 T45：LLM 整理产出的组规则（旧宿主无该端点 → 空数组，区块照常显示"暂无"）。
     const groupRules = state.llmGroupRules ?? [];
     const catalogGroups = parseCatalogGroups(catalog);
@@ -436,6 +436,18 @@ export function WorkspaceOnlySection(
                         />
                     </div>
                     <div className={css.desc}>{t("learn.autoApproveDesc")}</div>
+                    <div className={entryRowCss.item}>
+                        <span className={entryRowCss.path}>{t("learn.secondOpinion")}</span>
+                        <Switch
+                            checked={learn.llmSecondOpinion}
+                            label={t("learn.secondOpinion")}
+                            disabled={busy || !state.writable}
+                            onChange={(next) => {
+                                changeLearnConfig({llmSecondOpinion: next});
+                            }}
+                        />
+                    </div>
+                    <div className={css.desc}>{t("learn.secondOpinionDesc")}</div>
                     <div className={entryRowCss.item}>
                         <span className={entryRowCss.path}>{t("learn.assist")}</span>
                         <Switch

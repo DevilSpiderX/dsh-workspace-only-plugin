@@ -72,6 +72,7 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 | `llmAssist` | `true` | 用大模型自动整理学习数据（归纳命令/目录分组规律提高学习准确率）；可在设置页关闭 |
 | `llmModel` | `"auto"` | 整理用模型：`"auto"`=跟随用户当前使用的模型；或 `"<provider>::<model>"` 指定（设置页下拉列出 dsh 模型目录） |
 | `llmReasoningEffort` | `"default"` | 整理用模型的推理等级（`default` 或模型支持的档位名） |
+| `llmSecondOpinion` | `false` | **超时后的二次审批**（T48，设置页开关）：三键审批因**超时**被拒时允许 agent 调用 `workspace_only_second_opinion` 请《整理用模型》复核一次（复用 `llmModel`/`llmReasoningEffort`，不新增模型配置）；通过 = 一次性放行令牌（同调用 5 分钟内放行一次）。用户明确拒绝、敏感文件永不进入复核；关闭时该工具对 agent 完全不可见、直接调用也零 LLM 请求、零写库 |
 
 手动编辑示例（profile 的 `cordis.patch.yml` 追加）：
 
@@ -156,9 +157,11 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 
 **T47 起一行自证误判**：`0005_approval_diagnostics` 给每行补 12 个诊断列——`token`（当真为路径的那个词）、`shape_sig`（五段形态签名）、`hit_reason`（`outside`/`sensitive`）、`hit_rule`（判定分支：`outside-absolute`/`outside-escape`/`outside-home`/`outside-relative`/`outside-symlink`/`outside-pattern`/`outside-generic`/`sensitive-name`）、`scan_source`（`ast`/`lexical`/`tool-arg`/`search-pattern`/`generic`）、`gate_layers`（十道判定的快照）、`tool_args`（脱敏留痕的入参）、`root`（会话工作目录）、`dialect`（`pwsh`/`bash`）、`env_snapshot`（插件版本/schema 版本/规则集/node/平台/语法源）、`deny_cause`、`code`。定位误判不必再翻会话日志、不必 join 别的表、也不必复现：`node scripts/explain-approval.ts --db <learn.sqlite3> --last [--match <text>]`（或 `--id <uuid>`）用**当前**扫描器重放该行的 `tool_args`/`root`/`dialect`，对照记录值给出 `expected`（`allow`/`ask`）与 `misjudged`，并说明原因；`--format json` 可直接喂脚本（脚本直读 `src/`，在仓库工作区内运行，与其它 `scripts/verify-*.ts` 同一约定；只读打开库、不跑迁移、不写库）。`hit_rule` 要配合 `env_snapshot.ruleset`（即 `SCANNER_RULESET`，判定语义一改就 bump）才能分清「当时为什么这么判」与「现在还是不是这样判」。
 
-schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down SQL 成对文件 + `_migrations` 历史表，启动时自动应用）：结构变更留痕可回查，破坏性变更直接写在迁移里（数据可丢弃、不做兼容迁移）。当前表：`hit_events`（形态命中）、`learned_exemptions`（L1 形态豁免）、`approval_events`（审批事件）、`learned_policies`（L2 意图策略，四层特征键）、`llm_group_rules`（LLM 整理产出的组规则）、`llm_tidy_runs`（LLM 整理审计）。`0004_tidy_command_name` 是**破坏性迁移**：给 `approval_events` 加 `command_name`，并 DROP 重建 `llm_group_rules` 清掉 T45 之前的 19 条垃圾组（历史可在 `llm_tidy_runs.output_json` 追溯）。
+schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down SQL 成对文件 + `_migrations` 历史表，启动时自动应用）：结构变更留痕可回查，破坏性变更直接写在迁移里（数据可丢弃、不做兼容迁移）。当前表：`hit_events`（形态命中）、`learned_exemptions`（L1 形态豁免）、`approval_events`（审批事件）、`learned_policies`（L2 意图策略，四层特征键）、`llm_group_rules`（LLM 整理产出的组规则）、`llm_tidy_runs`（LLM 整理审计）、`second_opinion_events`（T48 二次审批审计，见下一节）。`0004_tidy_command_name` 是**破坏性迁移**：给 `approval_events` 加 `command_name`，并 DROP 重建 `llm_group_rules` 清掉 T45 之前的 19 条垃圾组（历史可在 `llm_tidy_runs.output_json` 追溯）。
 
 `0005_approval_diagnostics` 是**纯加列**迁移（12 个可空诊断列 + 2 个索引），down 把列全部 DROP 回去——老库升级后历史行读到的诊断列是空串（`row.X ?? ""`），据此可区分「T47 之前记的」与「T47 之后记的」。
+
+`0006_second_opinion` 是**纯建表**迁移（`second_opinion_events` + 3 个索引），down 直接 DROP 该表。它只存审计副本（提示词与模型返回），撤销不影响门禁语义——没有它时二次审批照常工作，只是失去事后定位能力。
 
 ## deny 原因与 agent 感知（T33）
 
@@ -175,6 +178,28 @@ schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down
 | （环境） | `workspace-only/no-agent` | 调用无 agent 上下文 | 环境问题 |
 
 > 词汇是 agent 契约（AGENTS.md「deny 原因词汇与 `info.code` 是 agent 契约」条目）：改文案必须同步 `code` 与文档。超时类 deny **永远 fail-closed**（照拒），细分只影响 agent 的后续行为与学习层的负样本口径。
+
+## 超时拒绝后的大模型二次审批（T48）
+
+三键审批**因超时被拒**（`info.code = workspace-only/timeout`，即没人应答，不是用户表态）时，agent 可以调用工具 `workspace_only_second_opinion` 请《整理用模型》复核**这一次**调用。开关在「设置 → Workspace Only → 学习与自动整理 → 超时后由大模型复核」（`Config.llmSecondOpinion`，默认**关闭**）。
+
+| 维度 | 行为 |
+|---|---|
+| 触发条件 | 只有 `denyCause = timeout` 且本次调用**不含敏感目标**的拒绝会被登记；`user-denied` / `user-rejected` 永不登记，且会**清除**同指纹的旧超时登记 |
+| 模型 | 直接复用「整理用模型」（`llmModel` / `llmReasoningEffort`，`auto` = 跟随当前模型），**不新增模型配置** |
+| 通过 | 发放**一次性放行令牌**（绑「会话血缘根 + 工具名 + 参数指纹」，5 分钟过期）：agent 原样重试该调用时门禁直接放行一次，语义严格等于卡片上的「仅此一次」。不写白名单、不写 pattern、不进学习样本 |
+| 不通过 | 模型 `reject` / 输出不可解析 / 调用异常 / 无可用模型，一律按不通过返回（fail-closed） |
+| 敏感文件 | **永不**交给模型代答：工具返回 `status: "sensitive"`，不发起 LLM 请求 |
+| 开关关闭 | 工具**不出现在 agent 可见的工具列表**（`ctx.tools.register` 的 `when`），且内部直接调用也立即返回：**零 LLM 请求、零 sqlite 写入** |
+
+**审计表 `second_opinion_events`（`0006_second_opinion`）**：每次调用一行，供开发者定位误判——`at`（调用时间）、`session_id`/`root_id`（会话与血缘根）、`tool`/`tool_args`（被审批的操作与参数，内容类键已脱敏）、`deny_cause`/`deny_code`/`reason`（原始拒绝原因）、`sensitive`、`switch_on`（开关状态）、`status`（`disabled`/`no-timeout`/`args-mismatch`/`sensitive`/`no-model`/`invalid-output`/`llm-error`/`approved`/`rejected`）、`verdict`/`reasoning`（模型判定与理由）、`model`、`prompt_system`/`prompt_user`（提交给 LLM 的审批内容）、`prompt_digest`、`output`（模型原始返回）、`token_id`（通过时发放的令牌）、`ms`（耗时）、`error`（异常）。该表是**审计**：不随「重置学习数据」清空，只随 `learnRetentionDays` 压实；`verdict` 为 `llm-approved` 的审批事件（模型代批的放行）**不进学习样本**，也**不进 LLM 整理样本**。Remote `secondOpinionEvents(limit)` 可查最近若干行。
+
+验证（不依赖宿主）：
+
+```sh
+node scripts/verify-second-opinion.ts   # 41 项：迁移 up/down、开关关闭零副作用、用户拒绝、令牌一次性、审计完整性、源码看守
+pnpm test -- tests/second-opinion.test.ts
+```
 
 ## 输入框命令：/wo-allow
 

@@ -37,7 +37,7 @@ describe("DENY_CAUSE（agent 契约词汇，稳定不改）", () => {
         assert.deepEqual(Object.values(DENY_CAUSE).sort(), ["cancelled", "no-channel", "timeout", "user-denied", "user-rejected"]);
     });
 
-    it("CHANNEL 六通道值（历史契约）", () => {
-        assert.deepEqual(Object.values(CHANNEL).sort(), ["always-batch", "fast-deny", "none", "panel", "question", "system-dialog"]);
+    it("CHANNEL 七通道值（历史契约 + T48 模型二次审批）", () => {
+        assert.deepEqual(Object.values(CHANNEL).sort(), ["always-batch", "fast-deny", "llm-second-opinion", "none", "panel", "question", "system-dialog"]);
     });
 });

@@ -39,6 +39,13 @@ export interface LearnConfigView {
     llmAssist: boolean;
     llmModel: string;
     llmReasoningEffort: string;
+    /**
+     * T48：超时拒绝后允许 agent 请整理用模型二次复核（默认关）。
+     *
+     * 关闭时该工具既不进 agent 可见工具列表，也不写任何审计记录 —— 因此这是
+     * 一个"彻底不存在"的开关，而不是"只是不生效"。
+     */
+    llmSecondOpinion: boolean;
 }
 
 /**
@@ -399,7 +406,9 @@ const WorkspaceOnlySettingsController = class {
                 autoApproveFromHistory: view.value?.autoApproveFromHistory !== false,
                 llmAssist: view.value?.llmAssist !== false,
                 llmModel: typeof view.value?.llmModel === "string" ? view.value.llmModel as string : "auto",
-                llmReasoningEffort: typeof view.value?.llmReasoningEffort === "string" ? view.value.llmReasoningEffort as string : "default"
+                llmReasoningEffort: typeof view.value?.llmReasoningEffort === "string" ? view.value.llmReasoningEffort as string : "default",
+                // T48：默认关闭（旧宿主缺字段也按关闭处理，与 host 侧 fail-closed 一致）。
+                llmSecondOpinion: view.value?.llmSecondOpinion === true
             };
             state.revision = typeof view.revision === "number" ? view.revision : state.revision;
         });
