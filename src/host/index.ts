@@ -147,7 +147,21 @@ export const Config = z.object({
     autoApproveSensitive: z.boolean().default(false).volatile(),
     // T39 LLM 整理：可开关；模型 "auto" = 跟随用户当前模型，或 "provider::model" 显式指定。
     llmAssist: z.boolean().default(true).volatile(),
+    /**
+     * **插件级通用模型**（T49 起明确语义）：插件内所有需要模型的功能共用这一份
+     * ——LLM 整理（上面的 `llmAssist`）与超时后的二次复核（下面的
+     * `llmSecondOpinion`）。设置页把它显示为独立的「插件用模型」区块，**不再**
+     * 嵌在「学习与自动整理」分组里。
+     *
+     * **字段名刻意不改**（仍是 `llmModel`）：改名会让老配置里已选的模型变成孤儿
+     * 键，必须写迁移 + 回退兜底才能不丢；本次需求只是"换位置 + 换显示名"，保持
+     * 字段名即零迁移、用户已选模型原样继续生效。新增任何需要大模型的功能都必须
+     * 读这个字段，**不得**再加第二份模型配置。
+     *
+     * `"auto"` = 跟随用户当前模型；`"provider::model"` = 显式指定。
+     */
     llmModel: z.string().default("auto").volatile(),
+    /** 插件级通用模型的推理等级（`"default"` 或模型支持的档位名）。 */
     llmReasoningEffort: z.string().default("default").volatile(),
     /**
      * T48：**超时拒绝**后的二次审批（默认关闭）。
@@ -155,7 +169,7 @@ export const Config = z.object({
      * 超时（`workspace-only/timeout`）只是"没人应答"的 fail-closed，不是用户表态，
      * 因此允许 agent 调用 `workspace_only_second_opinion` 请模型复核一次；
      * 用户明确拒绝（`user-denied`/`user-rejected`）永不进入复核。模型直接复用
-     * 上面的 `llmModel`/`llmReasoningEffort`（"整理用模型"），**不新增模型配置**。
+     * 上面的插件级通用模型（`llmModel`/`llmReasoningEffort`），**不新增模型配置**。
      *
      * 关闭时该工具不进 agent 可见的工具列表（`ctx.tools.register` 的 `when`），
      * 且即使被直接调用也立即返回：不发起任何 LLM 请求、不写任何记录。
@@ -696,7 +710,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
     ctx.effect(() => () => clearInterval(tidyTimer), "workspace-only: llm tidy");
 
     /**
-     * T48：超时后的二次审批。**模型复用上面的整理用模型**（同一 `tidyBridge`
+     * T48：超时后的二次审批。**模型复用上面的插件级通用模型**（同一 `tidyBridge`
      * 与同一 `llmModel`/`llmReasoningEffort` 字段），不新建模型配置。
      *
      * 开关是 `llmSecondOpinion` ∧ 主开关 `enabled`（`secondOpinionOn`，声明在

@@ -224,13 +224,13 @@ export function WorkspaceOnlySection(
     const efforts = selectedModel?.efforts ?? [];
     // T39-fix：Menu 弹层的选项表（`group` 首现时由 PickRow 插分组标题）。
     const modelOptions: ReadonlyArray<{id: string; label: string; group?: string | undefined}> = [
-        {id: "auto", label: t("learn.modelAuto")},
+        {id: "auto", label: t("pluginModel.modelAuto")},
         ...catalogGroups.flatMap((group) => group.models.map((model) => ({
             id: `${group.id}::${model.id}`, label: model.name, group: group.name
         })))
     ];
     const effortOptions: ReadonlyArray<{id: string; label: string; group?: string | undefined}> = [
-        {id: "default", label: t("learn.effortDefault")},
+        {id: "default", label: t("pluginModel.effortDefault")},
         ...efforts.map((effort) => ({id: effort.id, label: effort.name}))
     ];
     return (
@@ -417,6 +417,45 @@ export function WorkspaceOnlySection(
                     </div>
                 )}
             </div>
+            {/* T49：插件级通用模型 —— 独立区块。插件内所有需要大模型的功能
+                （学习数据整理 + 超时后的二次复核）都读这一份配置；字段名仍是
+                `llmModel`/`llmReasoningEffort`，因此已选模型不会因这次搬迁丢失。 */}
+            <div className={css.panel}>
+                <div className={css.title}>{t("pluginModel.title")}</div>
+                <div className={entryRowCss.list}>
+                    <div className={css.desc}>{t("pluginModel.desc")}</div>
+                    {catalogFailed ? <div className={css.learnError}>{t("learn.catalogError")}</div> : null}
+                    <div className={entryRowCss.item}>
+                        <span className={entryRowCss.path}>{t("pluginModel.model")}</span>
+                        <PickRow
+                            value={learn.llmModel}
+                            options={modelOptions}
+                            disabled={busy || !state.writable}
+                            onPick={(id) => {
+                                changeLearnConfig({llmModel: id, llmReasoningEffort: "default"});
+                            }}
+                        />
+                    </div>
+                    {efforts.length === 0 ? (
+                        <div className={entryRowCss.item}>
+                            <span className={entryRowCss.path}>{t("pluginModel.effort")}</span>
+                            <span>{t("pluginModel.effortDefault")}</span>
+                        </div>
+                    ) : (
+                        <div className={entryRowCss.item}>
+                            <span className={entryRowCss.path}>{t("pluginModel.effort")}</span>
+                            <PickRow
+                                value={learn.llmReasoningEffort === "default" || efforts.some((effort) => effort.id === learn.llmReasoningEffort) ? learn.llmReasoningEffort : "default"}
+                                options={effortOptions}
+                                disabled={busy || !state.writable}
+                                onPick={(id) => {
+                                    changeLearnConfig({llmReasoningEffort: id});
+                                }}
+                            />
+                        </div>
+                    )}
+                </div>
+            </div>
             <div className={css.panel}>
                 <div className={css.title}>{t("learn.title")}</div>
                 {/* T39-fix：写回失败/目录失败的错误不再无声（此前只进顶部描述区，易被当"无反应"）。 */}
@@ -424,6 +463,8 @@ export function WorkspaceOnlySection(
                 {catalogFailed ? <div className={css.learnError}>{t("learn.catalogError")}</div> : null}
                 <div className={entryRowCss.list}>
                     <div className={css.desc}>{t("learn.desc")}</div>
+                    {/* T49：模型已搬到上方独立区块，这里只留一行指引，避免读者以为配置没了。 */}
+                    <div className={css.desc}>{t("learn.machineHint")}</div>
                     <div className={entryRowCss.item}>
                         <span className={entryRowCss.path}>{t("learn.autoApprove")}</span>
                         <Switch
@@ -459,35 +500,6 @@ export function WorkspaceOnlySection(
                             }}
                         />
                     </div>
-                    <div className={entryRowCss.item}>
-                        <span className={entryRowCss.path}>{t("learn.model")}</span>
-                        <PickRow
-                            value={learn.llmModel}
-                            options={modelOptions}
-                            disabled={busy || !state.writable}
-                            onPick={(id) => {
-                                changeLearnConfig({llmModel: id, llmReasoningEffort: "default"});
-                            }}
-                        />
-                    </div>
-                    {efforts.length === 0 ? (
-                        <div className={entryRowCss.item}>
-                            <span className={entryRowCss.path}>{t("learn.effort")}</span>
-                            <span>{t("learn.effortDefault")}</span>
-                        </div>
-                    ) : (
-                        <div className={entryRowCss.item}>
-                            <span className={entryRowCss.path}>{t("learn.effort")}</span>
-                            <PickRow
-                                value={learn.llmReasoningEffort === "default" || efforts.some((effort) => effort.id === learn.llmReasoningEffort) ? learn.llmReasoningEffort : "default"}
-                                options={effortOptions}
-                                disabled={busy || !state.writable}
-                                onPick={(id) => {
-                                    changeLearnConfig({llmReasoningEffort: id});
-                                }}
-                            />
-                        </div>
-                    )}
                     <div className={entryRowCss.item}>
                         <span className={entryRowCss.path}>{tidyInfo === null ? "" : tidyInfo}</span>
                         <button

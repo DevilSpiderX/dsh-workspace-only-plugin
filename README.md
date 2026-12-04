@@ -70,9 +70,9 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 | `autoApproveMinSamples` | `5` | L2 自动通过的最少样本数（精确特征 + 组先验合计；低于此值一律弹窗） |
 | `autoApproveSensitive` | `false` | 敏感文件也允许 L2 自动通过（默认关：敏感文件永远弹窗，开启后用户自担） |
 | `llmAssist` | `true` | 用大模型自动整理学习数据（归纳命令/目录分组规律提高学习准确率）；可在设置页关闭 |
-| `llmModel` | `"auto"` | 整理用模型：`"auto"`=跟随用户当前使用的模型；或 `"<provider>::<model>"` 指定（设置页下拉列出 dsh 模型目录） |
-| `llmReasoningEffort` | `"default"` | 整理用模型的推理等级（`default` 或模型支持的档位名） |
-| `llmSecondOpinion` | `false` | **超时后的二次审批**（T48，设置页开关）：三键审批因**超时**被拒时允许 agent 调用 `workspace_only_second_opinion` 请《整理用模型》复核一次（复用 `llmModel`/`llmReasoningEffort`，不新增模型配置）；通过 = 一次性放行令牌（同调用 5 分钟内放行一次）。用户明确拒绝、敏感文件永不进入复核；关闭时该工具对 agent 完全不可见、直接调用也零 LLM 请求、零写库 |
+| `llmModel` | `"auto"` | **插件用模型**（插件级通用模型，设置页独立区块）：`"auto"`=跟随用户当前使用的模型；或 `"<provider>::<model>"` 指定（设置页下拉列出 dsh 模型目录）。插件内**所有**需要大模型的功能（LLM 整理 + 超时后的二次复核）都读这一份配置，不存在第二份 |
+| `llmReasoningEffort` | `"default"` | 插件用模型的推理等级（`default` 或模型支持的档位名） |
+| `llmSecondOpinion` | `false` | **超时后的二次审批**（T48，设置页开关）：三键审批因**超时**被拒时允许 agent 调用 `workspace_only_second_opinion` 请插件用模型复核一次（复用 `llmModel`/`llmReasoningEffort`，不新增模型配置）；通过 = 一次性放行令牌（同调用 5 分钟内放行一次）。用户明确拒绝、敏感文件永不进入复核；关闭时该工具对 agent 完全不可见、直接调用也零 LLM 请求、零写库 |
 
 手动编辑示例（profile 的 `cordis.patch.yml` 追加）：
 
@@ -141,7 +141,7 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 设置 → Workspace Only 的「学习与自动整理」面板：
 
 - **用大模型自动整理学习数据**（`llmAssist`，可关闭）：把审批事件里的工具/命令名/目录/判决样本交给所选模型归纳**分组规律**（如 `docker` 命令族、某目录下的脚本族），落成组规则（`llm_group_rules`）为 L2 提供组先验——新特征只要落进已知分组就带着组的样本量起步，学习收敛快得多；
-- **整理用模型**（`llmModel`）：默认「跟随当前模型」（dsh 当前选中的模型），也可下拉指定（列出 dsh 模型目录的全部模型，按 provider 分组）与推理等级（`llmReasoningEffort`）；
+- **模型取自上方「插件用模型」**（`llmModel` / `llmReasoningEffort`）：T49 起模型配置是设置页里一个**独立区块**（插件级通用模型），不再是本面板的一项；本面板与超时二次复核共用这一份配置，详见「插件用模型」小节；
 - **LLM 只整理、不裁决**：模型输出只取「哪些调用属于一组」的**分组匹配规则**（工具 + 命令 glob + 目录 glob），数字与裁决字段一律无视、组计数由服务端从真实样本实算——LLM 无法通过虚报数字抬高置信；产物同样过方向锁与 deny 传染（组内有拒绝则整组否决自动通过）；每次整理落 `llm_tidy_runs` 审计（模型、prompt 摘要、结果、应用条数），失败弃用不阻塞门禁；
 - **产物质量闸门**（T45）：模型输出逐组校验——`dir` 是**安全关键维度**，纯通配/空串的组一律丢弃（否则「某目录被放过」会被外推成「任何目录都能放过」，K1 退化成 K2）；`tool` 同样不许纯通配；零样本组（匹配不到任何 K1 精确样本，说明模型编了个不存在的意图）不进库；本轮没再产出的旧组按僵尸规则清理；`directory` 投影先过 `looksLikeDir`，扫描器误报的模式串（`\target\`、`/fire/|"/law/…`）不进 prompt；命令名与 L2 的 K1 **同源**（审批事件在弹窗那一刻就落 `command_name`，历史行为空时回落到收紧的首词推断，猜不出来即空串）；上次整理时刻从 `llm_tidy_runs` 恢复，进程重启后不会立刻白跑一轮；
 - **组规则可见面**（T45）：设置页列出全部组规则（`工具 | 命令 | 目录` + 样本/放行/拒绝计数），可疑的直接删除（Remote `llmGroupRules` / `removeLlmGroupRule(id)`）；此前这层产物完全不可见，只能去翻 `learn.sqlite3`；
@@ -179,14 +179,30 @@ schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down
 
 > 词汇是 agent 契约（AGENTS.md「deny 原因词汇与 `info.code` 是 agent 契约」条目）：改文案必须同步 `code` 与文档。超时类 deny **永远 fail-closed**（照拒），细分只影响 agent 的后续行为与学习层的负样本口径。
 
+## 插件用模型（插件级通用模型，T49）
+
+设置 → Workspace Only 里有一个**独立区块**「插件用模型」（`Config.llmModel` + `Config.llmReasoningEffort`）。它是**插件级通用模型**：插件内所有需要大模型的功能都读这一份配置——
+
+| 功能 | 用的模型 |
+|---|---|
+| LLM 整理学习数据（`llmAssist`） | 插件用模型 |
+| 超时后的大模型二次审批（`llmSecondOpinion`，T48） | 插件用模型 |
+
+要点：
+
+- **只有一份**：不存在"整理专用的另一套模型配置"。新增任何需要大模型的功能都必须读 `llmModel`，不得新增第二份模型字段；
+- **`"auto"` = 跟随当前模型**（dsh 当前选中的模型，经 `agentDefaultModel.currentSelection()`）；也可下拉指定（列出 dsh 模型目录的全部模型，按 provider 分组）与推理等级（`llmReasoningEffort`，切换模型时回到 `default`）；
+- **T49 的搬迁不改字段名**：模型配置从「学习与自动整理」面板里**移出来**独立成区块，显示名从「整理用模型」改为「插件用模型」，但字段名仍是 `llmModel` / `llmReasoningEffort`、类型与默认值（`"auto"` / `"default"`）不变，写回仍走 `settings.mutate`。因此**升级不丢已选模型**：老配置里的 `llmModel: "provider::model"` 原样继续生效，无需迁移、无需回退读取；
+- 为什么不做字段改名：改名字会让老配置里的值变成孤儿键，必须写迁移 + 回退兜底才能不丢；需求只要求「位置 + 显示名」，保持字段名是零迁移、零丢失的做法（显示名与字段名分离本来就是本仓库的既有做法）。
+
 ## 超时拒绝后的大模型二次审批（T48）
 
-三键审批**因超时被拒**（`info.code = workspace-only/timeout`，即没人应答，不是用户表态）时，agent 可以调用工具 `workspace_only_second_opinion` 请《整理用模型》复核**这一次**调用。开关在「设置 → Workspace Only → 学习与自动整理 → 超时后由大模型复核」（`Config.llmSecondOpinion`，默认**关闭**）。
+三键审批**因超时被拒**（`info.code = workspace-only/timeout`，即没人应答，不是用户表态）时，agent 可以调用工具 `workspace_only_second_opinion` 请**插件用模型**复核**这一次**调用。开关在「设置 → Workspace Only → 学习与自动整理 → 超时后由大模型复核」（`Config.llmSecondOpinion`，默认**关闭**）。
 
 | 维度 | 行为 |
 |---|---|
 | 触发条件 | 只有 `denyCause = timeout` 且本次调用**不含敏感目标**的拒绝会被登记；`user-denied` / `user-rejected` 永不登记，且会**清除**同指纹的旧超时登记 |
-| 模型 | 直接复用「整理用模型」（`llmModel` / `llmReasoningEffort`，`auto` = 跟随当前模型），**不新增模型配置** |
+| 模型 | 直接复用「插件用模型」（`llmModel` / `llmReasoningEffort`，`auto` = 跟随当前模型），**不新增模型配置** |
 | 通过 | 发放**一次性放行令牌**（绑「会话血缘根 + 工具名 + 参数指纹」，5 分钟过期）：agent 原样重试该调用时门禁直接放行一次，语义严格等于卡片上的「仅此一次」。不写白名单、不写 pattern、不进学习样本 |
 | 不通过 | 模型 `reject` / 输出不可解析 / 调用异常 / 无可用模型，一律按不通过返回（fail-closed） |
 | 敏感文件 | **永不**交给模型代答：工具返回 `status: "sensitive"`，不发起 LLM 请求 |
@@ -320,6 +336,7 @@ node scripts/check-compat.ts     # 对本机 dsh 安装做契约自检
 - **T43：`failed — db unavailable` 的根因**——整理服务在装配时把 `learnService.db` **对象快照**存进依赖，而 `learn.sqlite3` 是异步打开的（Flyway 迁移 + 建连接），装配那一刻拿到的是 `available: false` 的空实现 stub，于是「立即整理」此后永远返回 `failed — db unavailable`（库其实完好：表、迁移历史、数据都在）。现在依赖改成**取值函数** `db: () => learnService.db` + `ready` 信号（等首次打开完成，上限 10s，绝不挂住）；失败原因也不再被吞——`openLearnDb` 区分迁移失败/`migrations/` 缺失/driver 打不开，结果文案带具体原因。附带修掉：就绪前点「重置学习数据」静默失败（现在等就绪并回报结果）、界面直接显示宿主英文状态词（改本地化文案）、切换开关/模型不清旧结果快照。
 - **T44：设置页状态开关改用官方 Switch**——设置 → Workspace Only 里三处「已开启 / 已关闭」文字按钮（顶部总开关、学习面板的「自动审批」与「用大模型自动整理学习数据」）全部换成 `@deepseek-ai/dsh-client-ui-primitives` 的 `Switch`（36×20 胶囊轨道 + 16px 圆钮，选中态 `--dsw-alias-brand-primary` 蓝色、未选中 `--dsw-alias-border-l3`），视觉状态由组件自带的 `role="switch"` + `aria-checked` 驱动，禁用态 `opacity: .5`；界面上不再出现「已开启/已关闭」两个词，配置字段、写回通道与点击语义（`enabled` / `autoApproveFromHistory` / `llmAssist`）一字未改。
 - **T45：LLM 整理产出的组规则全是垃圾的根因**——现网 19 组里 12 组零样本、`&`/`$*`/`*xml*`/`foreach`/`if` 这些根本不是命令名、`dir` 一律是 `*`。逐条根因：①命令名口径错位（整理侧取 `approval_events.command` 的全文首词，L2 的 K1 取语法层的 `shapeSig[1]`，`$javap`/`&`/`[xml]$s` 这种脚本碎片因此成了「命令」）；②`parseTidyOutput` 只校验字符集与长度，不管语义；③零样组照落库；④落库只 upsert 本轮、从不清理不再产出的旧组；⑤组先验绕过目录维度且多个命中组**累加**（同一 K1 行被重复计数）；⑥prompt 里「空串表示该维度不限」直接诱导模型全填 `*`；⑦`lastRunAt` 是内存变量，重启后立刻白跑一轮；⑧投影把扫描器误报的模式串（`\target\`、`/fire/|"/law/…`）当真目录发给模型。修法：审批事件在弹窗那一刻落 `command_name`（与 K1 同源）、`parseTidyOutput` 逐组过滤纯通配/空串的 `dir` 与 `tool`、零样组不落库、僵尸组清理、`isConcreteGroup` 收紧组先验（且只取样本量最大的命中组、不累加）、prompt 重写为「dir 必填且只能写真实目录或前缀 + `*`」、`lastRunAt` 从 `llm_tidy_runs` 恢复、投影先过 `looksLikeDir`；设置页新增组规则可见面与删除按钮（Remote `llmGroupRules` / `removeLlmGroupRule(id)`）。存量 19 条垃圾组由迁移 `0004` 直接 DROP 重建清空。
+- **T49：模型配置独立成「插件用模型」区块**——`llmModel` / `llmReasoningEffort` 从「学习与自动整理」面板里移出来，成为设置页一个**独立区块**「插件用模型」，语义明确为**插件级通用模型**（插件内所有需要大模型的功能共用这一份：LLM 整理 + T48 超时二次复核）。显示名从「整理用模型」改为「插件用模型」，**字段名、类型与默认值一字未改**（仍是 `llmModel` / `llmReasoningEffort`，`"auto"` / `"default"`，写回仍走 `settings.mutate`），因此**升级不丢用户已选模型**、无需迁移；文案键 `learn.model` 被 `pluginModel.*` 取代（旧键删除，学习面板留一行「本面板的模型取自上方的『插件用模型』」指引）。
 - 管理 RPC 有变更（若你有脚本直调 `workspaceOnly/*`）：`setBypass(sessionId, enabled)` → `setScope(sessionId, scope)`（`scope` ∈ `workspace` / `outside-read` / `outside-write`），新增 `addGlobalAlways(dir)`，`snapshot` 的 `sessions[]` 由 `bypass: boolean` 改为 `scope: string`。
 - 管理 RPC 的 `args` 字段名（`sessionId`/`scope`/`dir`/`entry`/`requestId`/`choice`）即各方法的 wire 契约，由插件注册的 strict 调用描述符固定（此前源码签名推断的方式在压缩产物上会全部报 `args fields do not match the descriptor`）；改方法签名或调用载荷后跑 `node scripts/verify-remote-service.ts` 核对三方一致。
 

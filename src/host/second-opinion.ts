@@ -5,7 +5,7 @@
  * `user-denied` / `user-rejected` 是**用户意志**，绝不能被模型改写；`timeout` /
  * `no-channel` / `cancelled` 只是"没人应答"的 fail-closed。本模块只对其中
  * **`timeout`** 这一种提供二次复核：agent 拿到 `info.code=workspace-only/timeout`
- * 后可以调用 `workspace_only_second_opinion`，由**已有的「整理用模型」**
+ * 后可以调用 `workspace_only_second_opinion`，由**插件级通用模型**
  * （`Config.llmModel` / `llmReasoningEffort`，见 `llm-tidy.ts` 的 `resolveTidyModel`）
  * 判断这次是否放行。**不新建任何模型配置**。
  *
@@ -197,7 +197,7 @@ export interface SecondOpinionOptions {
      * 返回 false 时 `review()` 立即返回：零 LLM、零写库。
      */
     readonly enabled: () => boolean;
-    /** `Config.llmModel`：`"auto"` 或 `"provider::model"`（复用整理用模型）。 */
+    /** `Config.llmModel`：`"auto"` 或 `"provider::model"`（复用插件级通用模型）。 */
     readonly model: () => string;
     /** `Config.llmReasoningEffort`。 */
     readonly reasoningEffort: () => string;
@@ -290,7 +290,7 @@ export function buildSecondOpinionPrompt(record: RejectionRecord): {system: stri
  * 创建二次审批服务。
  *
  * @param deps - 存储取值函数、就绪信号、LLM 调用面与默认模型解析。
- * @param options - 开关与模型路由（复用整理用模型的配置字段）。
+ * @param options - 开关与模型路由（复用插件级通用模型的配置字段）。
  * @returns 服务实例（拒绝登记 + 令牌 + 复核流程）。
  */
 export function createSecondOpinionService(deps: SecondOpinionDeps, options: SecondOpinionOptions): SecondOpinionService {
@@ -401,7 +401,7 @@ export function createSecondOpinionService(deps: SecondOpinionDeps, options: Sec
                 return outcome(SECOND_OPINION_STATUS.argsMismatch, "", "", "", "", "the supplied arguments differ from the denied call; retry with the original call's arguments");
             }
         }
-        // 5) 模型路由（复用整理用模型配置；`auto` 跟随当前默认模型）。
+        // 5) 模型路由（复用插件级通用模型配置；`auto` 跟随当前默认模型）。
         const modelRef = resolveTidyModel(options.model(), options.reasoningEffort(), deps.resolveDefaultModel());
         if (modelRef === void 0) {
             await waitReady();

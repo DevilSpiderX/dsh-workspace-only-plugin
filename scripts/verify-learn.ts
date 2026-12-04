@@ -481,5 +481,28 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("index.ts 以取值函数 + ready 信号装配整理服务（T43）", /db\s*:\s*\(\s*\)\s*=>\s*learnService\s*\.\s*db\b/u.test(source) && /ready\s*:\s*learnService\s*\.\s*ready\b/u.test(source));
 }
 
+// --- T49：模型配置是**插件级通用**的一项，设置页有独属区块 ---
+{
+    // 三件事必须同时成立，否则"搬出学习分组"就只是文案游戏：
+    // 1) 设置页有独立区块标题 `pluginModel.title`；
+    // 2) 该区块在「学习与自动整理」面板**之前**（读者顺序即语义顺序）；
+    // 3) 学习面板不再引用 `learn.model` / `learn.effort`（否则模型仍嵌在原分组里）。
+    const section = readFileSync(fileURLToPath(new URL("../src/client/WorkspaceOnlySection.tsx", import.meta.url)), "utf8");
+    const pluginAt = section.indexOf('t("pluginModel.title")');
+    const learnAt = section.indexOf('t("learn.title")');
+    check("设置页有独立的「插件用模型」区块（T49）", pluginAt >= 0, `pluginModel.title at ${pluginAt}`);
+    check("「插件用模型」区块排在「学习与自动整理」之前（T49）", pluginAt >= 0 && learnAt > pluginAt, `plugin=${pluginAt} learn=${learnAt}`);
+    check("学习面板不再内嵌模型/推理行（T49）", /learn\.(?:model|effort|modelAuto|effortDefault)\b/u.test(section) === false);
+    // Config 层：字段名必须仍是 llmModel / llmReasoningEffort（改名会丢用户已选模型）。
+    const indexSource = readFileSync(fileURLToPath(new URL("../src/host/index.ts", import.meta.url)), "utf8");
+    check("Config 仍用 llmModel/llmReasoningEffort（改名即丢已选模型，T49）",
+        /llmModel:\s*z\.string\(\)\.default\("auto"\)\.volatile\(\)/u.test(indexSource)
+        && /llmReasoningEffort:\s*z\.string\(\)\.default\("default"\)\.volatile\(\)/u.test(indexSource));
+    check("插件内只有一份模型配置（llmModel 只声明一次，T49）", (indexSource.match(/\bllmModel:/gu) ?? []).length === 1);
+    // 两种 LLM 功能都必须读同一字段（整理 + 二次复核）。
+    const sectionHasTwoReaders = (indexSource.match(/readVolatile\(config\.llmModel\)/gu) ?? []).length >= 2;
+    check("整理与二次复核读同一份插件用模型（T49）", sectionHasTwoReaders);
+}
+
 console.log(`${pass}/${total} passed`);
 if (pass !== total) process.exitCode = 1;
