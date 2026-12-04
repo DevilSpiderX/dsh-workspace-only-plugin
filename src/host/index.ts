@@ -29,7 +29,7 @@ import type {SecondOpinionService} from "./second-opinion.ts";
 import {createSecondOpinionTool, SECOND_OPINION_TOOL} from "./second-opinion-tool.ts";
 import type {LearnHitInput} from "./learn.ts";
 import {initSyntaxParsers} from "./shell-syntax.ts";
-import {ensureScopePersisted, rootSessionIdOf, SCOPE, sessionScope, setSessionScope} from "./session-state.ts";
+import {ensureScopePersisted, rootSessionIdOf, SCOPE, scopeKeyOf, sessionScope, setSessionScope} from "./session-state.ts";
 import {parseAllowDirInput} from "./allow-command.ts";
 import {knownSessionIds, pruneOrphanSessionDirs, PRUNE_INTERVAL_MS} from "./session-cleanup.ts";
 import type {ResolveParent, Scope} from "./session-state.ts";
@@ -766,8 +766,9 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         },
         // 任务 T2：新白名单条目批量放行匹配的待决 ask。
         // 任务 T20：回调携带待决项的会话对象，会话级条目只在自己的主会话
-        //（血缘根）下匹配。
+        //（血缘根）下匹配；批量放行同样按血缘根跨子代理匹配（白名单是共享的）。
         isAlwaysAllowed: (path, session) => alwaysAllows(path, session),
+        resolveRoot: (sessionId) => rootSessionIdOf(resolveSession(ctx, sessionId) ?? sessionId, resolveParent),
         // 任务 T12：敏感 pattern 已持久化的排队 ask 不弹卡片直接结算
         // （pattern 维度，绝不是目录）。
         isPatternAllowed: (pattern) => stringList(config.sensitiveAlways, []).includes(pattern),
@@ -807,7 +808,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         // `outside-write`（完全放开）放行所有工作区外读写，`outside-read`（工作区外只读）
         // 放行纯读取工具的工作区外读。敏感文件询问（任务 T4）在所有档位都会触发 ——
         // 两个维度正交（上面的 deny 规则压过它们全部）。
-        ensureScopePersisted(session);
+        ensureScopePersisted(session, resolveParent);
         const scope = sessionScope(session, resolveParent);
         if (!isEnabled()) return next();
         const outsideReadsPass = scope === SCOPE.outsideWrite || (scope === SCOPE.outsideRead && toolAccessKind(exec.name) === "read");
@@ -1154,6 +1155,40 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         return next();
     });
 
+    /**
+     * 跨窗口同步（档位）：把「某个血缘根的新档位」推给全部已连接客户端。
+     *
+     * 走与 ask/askDone **同一条**已放行的转发事件（`settings/document-updated`，
+     * `ask.ts` 的 notify 与 `index.tsx` 的订阅都在用它），不新增通道、不新增
+     * Remote 端点、不动 wire 契约（`remote-service.ts` 的 `REMOTE_WIRES` 不变）。
+     * 档位写的是 `plugin:` 记录而不是 Config，所以平台的 namespace 失效事件
+     * 不会因为这次修改而到达——必须显式广播，否则其它窗口停留在旧档位。
+     *
+     * 广播失败只影响其它窗口的即时刷新（各自下一次 `load()` 仍会拉到正确值），
+     * 绝不影响已落地的档位本身。
+     */
+    const emitScopeChanged = (rootId: string, scope: Scope): void => {
+        try {
+            ctx.emit("settings/document-updated", "workspace-only", {
+                scopeChanged: {rootId, scope}
+            });
+        } catch {
+            // 通知丢了最多让其它窗口晚一步刷新。
+        }
+    };
+
+    /**
+     * 跨窗口同步（白名单）：会话级/全局条目增删后让其它窗口的白名单视图刷新。
+     * 与档位广播同一通道、同一失败方向。
+     */
+    const emitListsChanged = (): void => {
+        try {
+            ctx.emit("settings/document-updated", "workspace-only", {listsChanged: true});
+        } catch {
+            // 同上。
+        }
+    };
+
     // 面向客户端的管理表面（任务 B 与 D）：白名单条目、最近 ask，以及按会话的旁路开关。
     createRemoteService(ctx, {
         snapshot(sessionId) {
@@ -1184,20 +1219,39 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             };
         },
         setScope(sessionId, scope) {
+            // 档位的作用域是血缘根（`session-state.ts` 的 `scopeKeyOf`）：主代理
+            // 窗口与任一子代理窗口改的是同一条记录、同一个实时值。`session` 优先
+            // 用 Session 对象（血缘行走要 header）；解析不到时裸 id 只影响实时值，
+            // 绝不写到别的会话上。
             const session = resolveSession(ctx, sessionId);
-            const applied = setSessionScope(session ?? sessionId, scope);
-            return {scope: applied};
+            const applied = setSessionScope(session ?? sessionId, scope, resolveParent);
+            const rootId = session === void 0 ? (scopeKeyOf(sessionId, resolveParent) ?? sessionId) : (scopeKeyOf(session, resolveParent) ?? session.id);
+            // 跨窗口同步：广播走与 ask/askDone 同一条已放行的转发事件
+            //（`settings/document-updated`），所有已连接客户端据此刷新档位，
+            // 而不是只有发起修改的那个窗口自己 `refreshRemote()`。
+            emitScopeChanged(rootId, applied);
+            return {scope: applied, rootId};
         },
         addAlways: (dir, sessionId) => {
-            // 会话级授权（ask 卡片、会话页）：条目绑授权会话的血缘根（显式 id，
-            // 否则取第一个活跃会话），写进会话白名单文件（T25）。解析不到会话
-            // 则降级为全局条目（写 Config）。
-            const session = resolveSession(ctx, sessionId) ?? liveSessions(ctx)[0];
-            return allowAlways(dir, session).then(() => ({always: mergedAlwaysList()}));
+            // 会话级授权（ask 卡片、会话页）：条目绑授权会话的血缘根，写进会话
+            // 白名单文件（T25）。**解析不到会话时降级为全局条目（写 Config）**——
+            // 绝不回落到「第一个活跃会话」：那会把授权写进另一个主会话的
+            // whitelist（既不放行当前会话、又放宽了无关会话）。
+            const session = resolveSession(ctx, sessionId);
+            return allowAlways(dir, session).then((where) => {
+                emitListsChanged();
+                return {always: mergedAlwaysList(), scope: where};
+            });
         },
         // 全局授权（设置页）：纯字符串条目，写 Config，处处生效。
-        addGlobalAlways: (dir) => allowAlways(dir).then(() => ({always: mergedAlwaysList()})),
-        removeAlways: (entry) => removeAlways(entry).then(() => ({always: mergedAlwaysList()})),
+        addGlobalAlways: (dir) => allowAlways(dir).then(() => {
+            emitListsChanged();
+            return {always: mergedAlwaysList()};
+        }),
+        removeAlways: (entry) => removeAlways(entry).then(() => {
+            emitListsChanged();
+            return {always: mergedAlwaysList()};
+        }),
         addDeny: (entry) => addDeny(entry).then(() => ({deny: denyList()})),
         removeDeny: (entry) => removeDeny(entry).then(() => ({deny: denyList()})),
         learnedFeatures: () => ({features: learnService.features()}),
