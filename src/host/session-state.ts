@@ -26,7 +26,10 @@
  * 血缘行走防环且有深度上限；任何无法解析的链路都降级到最严默认值
  * （fail-closed：宁可多问，绝不把别的会话的授权当成自己的）。
  */
-import {appendPluginRecord, pluginRecordOf} from "@deepseek-ai/dsh-session";
+// 0.2.3-alpha.3 起 `@deepseek-ai/dsh-session` 只留定义（不再是插件、不提供
+// `ctx.sessions`）；`appendPluginRecord`/`pluginRecordOf` 随 Session 实现搬进
+// `@deepseek-ai/dsh-session-store`（0.3.0-rc.1 核对）。类型面仍在 dsh-session。
+import {appendPluginRecord, pluginRecordOf} from "@deepseek-ai/dsh-session-store";
 import type {PluginRecordMap, PluginRecordType, Session, SessionSeq} from "@deepseek-ai/dsh-session";
 
 /** 本插件拥有的插件记录类型（语法：`plugin:` + 小写斜杠分段）。 */

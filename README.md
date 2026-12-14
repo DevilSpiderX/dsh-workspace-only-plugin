@@ -1,6 +1,6 @@
 # dsh-workspace-only-plugin
 
-DeepSeek Harness (dsh) 插件：把**任何沙箱模式**（read-only / workspace-write / danger-full-access / auto）下代理的文件访问限制在会话工作区内，越界访问一律请用户裁决；每个会话还能用 composer 旁的**档位选择框**把越界门禁放宽为「工作区外只读」或「完全放开」。适配 DSH **0.2.x**（已在 0.2.1-rc.5 验证）。
+DeepSeek Harness (dsh) 插件：把**任何沙箱模式**（read-only / workspace-write / danger-full-access / auto）下代理的文件访问限制在会话工作区内，越界访问一律请用户裁决；每个会话还能用 composer 旁的**档位选择框**把越界门禁放宽为「工作区外只读」或「完全放开」。适配 DSH **0.3.x**（已对 **0.3.0-rc.1** 源码逐条核对契约；0.2.2-rc.x 仍兼容——`check-compat.ts` 对两个版本都跑得通）。
 
 ## 功能
 
@@ -22,7 +22,7 @@ DeepSeek Harness (dsh) 插件：把**任何沙箱模式**（read-only / workspac
 
 ## 安装
 
-DSH 0.2 自带完整插件安装器（依赖安装、`dsh.bundle` 校验、版本兼容预检，不兼容会拒装并回滚），任选一条路径：
+DSH 自带完整插件安装器（依赖安装、`dsh.bundle` 校验、版本兼容预检，不兼容会拒装并回滚），任选一条路径：
 
 **方式一：web GUI 安装**
 
@@ -40,13 +40,13 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 
 > `github:` 直连不走安装源，机器需能直接访问 GitHub。访问不了时可下载 `.tgz` 后填绝对路径安装；插件若发布到 npm 后也可直接填包名。
 
-**升级 dsh 后**请跑一次自检：`node scripts/check-compat.ts`（探测审批词汇、pre-execute 词汇、插件记录通道、问答通道、volatile 配置、client 模块表等契约，漂移会打印差异报告）。
+**升级 dsh 后**请跑一次自检：`node scripts/check-compat.ts`（探测审批词汇、pre-execute 词汇、插件记录通道、问答通道、volatile 配置、client 模块表、工作区根语义、模型目录端点等契约，漂移会打印差异报告）。核对尚未安装的 dsh（源码 checkout 的 pack 产物、profile 快照）时加 `--root <node_modules 目录>`——它优先级最高：`node scripts/check-compat.ts --root tmp\compat\profiles\probe\node_modules`。
 
-> 为什么 `package.json` 不声明 `peerDependencies`：DSH 内部包的版本随发行版以 prerelease 形态演进（如 `0.2.1-rc.5`），semver 对 prerelease 的匹配规则是「只允许同 `major.minor.patch` 且带 prerelease 标记的比较器」——任何固定范围（包括 `*`）都会在下一次 rc 升级时误报「不兼容」。本插件按官方 Host-only bundle 的做法不声明依赖，真实兼容性由 `scripts/check-compat.ts` 探测实际契约来判定。
+> 为什么 `package.json` 不声明 `peerDependencies`：DSH 内部包的版本随发行版以 prerelease 形态演进（如 `0.3.0-rc.1`），semver 对 prerelease 的匹配规则是「只允许同 `major.minor.patch` 且带 prerelease 标记的比较器」——任何固定范围（包括 `*`）都会在下一次 rc 升级时误报「不兼容」。本插件按官方 Host-only bundle 的做法不声明依赖，真实兼容性由 `scripts/check-compat.ts` 探测实际契约来判定。
 
 ## 配置
 
-配置住在插件的 DSH 0.2 Config 里（当前 profile 的 `cordis.patch.yml` → `config`），设置卡片与插件共享同一份实时值：
+配置住在插件的 dsh Config 里（0.2 起的插件配置通道，0.3 同构；持久化在当前 profile 的 `cordis.patch.yml` → `config`），设置卡片与插件共享同一份实时值：
 
 | 字段 | 默认 | 说明 |
 |---|---|---|
@@ -206,14 +206,14 @@ schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down
 | 通过 | 发放**一次性放行令牌**（绑「会话血缘根 + 工具名 + 参数指纹」，5 分钟过期）：agent 原样重试该调用时门禁直接放行一次，语义严格等于卡片上的「仅此一次」。不写白名单、不写 pattern、不进学习样本 |
 | 不通过 | 模型 `reject` / 输出不可解析 / 调用异常 / 无可用模型，一律按不通过返回（fail-closed） |
 | 敏感文件 | **永不**交给模型代答：工具返回 `status: "sensitive"`，不发起 LLM 请求 |
-| 开关关闭 | 工具**不出现在 agent 可见的工具列表**（`ctx.tools.register` 的 `when`），且内部直接调用也立即返回：**零 LLM 请求、零 sqlite 写入** |
+| 开关关闭 | 工具**不出现在 agent 可见的工具列表**（0.3.0-rc.1 移除了注册期 `when`，改由装配层按开关**动态注册/撤销**），且内部直接调用也立即返回：**零 LLM 请求、零 sqlite 写入** |
 
 **审计表 `second_opinion_events`（`0006_second_opinion`）**：每次调用一行，供开发者定位误判——`at`（调用时间）、`session_id`/`root_id`（会话与血缘根）、`tool`/`tool_args`（被审批的操作与参数，内容类键已脱敏）、`deny_cause`/`deny_code`/`reason`（原始拒绝原因）、`sensitive`、`switch_on`（开关状态）、`status`（`disabled`/`no-timeout`/`args-mismatch`/`sensitive`/`no-model`/`invalid-output`/`llm-error`/`approved`/`rejected`）、`verdict`/`reasoning`（模型判定与理由）、`model`、`prompt_system`/`prompt_user`（提交给 LLM 的审批内容）、`prompt_digest`、`output`（模型原始返回）、`token_id`（通过时发放的令牌）、`ms`（耗时）、`error`（异常）。该表是**审计**：不随「重置学习数据」清空，只随 `learnRetentionDays` 压实；`verdict` 为 `llm-approved` 的审批事件（模型代批的放行）**不进学习样本**，也**不进 LLM 整理样本**。Remote `secondOpinionEvents(limit)` 可查最近若干行。
 
 验证（不依赖宿主）：
 
 ```sh
-node scripts/verify-second-opinion.ts   # 41 项：迁移 up/down、开关关闭零副作用、用户拒绝、令牌一次性、审计完整性、源码看守
+node scripts/verify-second-opinion.ts   # 42 项：迁移 up/down、开关关闭零副作用、用户拒绝、令牌一次性、审计完整性、源码看守（含「按开关动态注册/撤销」）
 pnpm test -- tests/second-opinion.test.ts
 ```
 
@@ -303,7 +303,7 @@ pnpm test -- tests/second-opinion.test.ts
 - 默认只精确扫描 8 个工具（`read`/`write`/`edit`/`read_image`/`glob`/`grep`/`bash`/`pwsh`，误报低）；MCP/插件注册的其他工具默认不设防。开启 `scanAllTools` 进入全量保守模式：任何工具的参数里出现路径形状值都会判定，配合 `scanIgnoreTools` 豁免误报工具；shell 命令内的**相对**敏感路径（如 `cat .env`）不在词法扫描范围内。
 - 在 workspace-write 会话，批准后的越界**写**仍受进程内写围栏拦截（`FS_SANDBOX_DENIED`），随后走 dsh 既有 `sandbox_permissions` 升权再确认一次——写操作始终需要明确同意；携带 `sandbox_permissions` 的调用仅在官方升权弹窗必现（目标模式严格宽于会话当前模式）时跳过本插件门禁（避免双弹窗），重复/畸形升权照走三键。
 - 三键卡片渲染依赖 Web 端（`conversation.composer` 槽位接管）；无 Web 客户端时回退通用问题卡片（TUI 等）→ 官方审批弹窗。卡片超时视为拒绝。设置 `fastDenyMs > 0` 可让无应答渠道的调用（后台/无 UI）秒级拒绝而不挂满超时（`fast-deny` 审计通道）。卡片席位按 `requestId` 去重；询问在 Host 侧结算（超时、批量放行、其他客户端作答）后广播 `askDone`，各端残留卡片自动撤下。**残留卡片的双保险**（T16）：回退问答卡在本地超时/迟到决策后一律 `abort`（平台随之撤卡，否则问答卡会永远留在 composer）；迟到挂载的卡片收到 `announce: {ok:false}`（Host 已结算）立即自清；另有本地自毁计时器（`dialogTimeoutMs` + 15 秒宽限）兜住 `askDone` 丢失的极端情形——本地撤卡不改裁决（Host 超时本来就 fail-closed 拒绝）。**卡片倒计时**（T29）：ask 载荷携带 `dialogTimeoutMs`，卡片自挂载起按秒递减显示剩余时间（回答后冻结、到 0 停在 0）；倒计时纯展示，超时仍由 Host 裁决（拒绝），载荷缺字段时不渲染倒计时、三键不受影响。
-- composer 档位选择框与会话页「白名单目录」视图依赖 Web 端槽位（`conversation.input.left` / `conversation.view`，用 `@deepseek-ai/dsh-client-ui-primitives` 渲染）；TUI 等无此界面时档位保持「仅工作区内」，白名单只能从设置页或询问卡片维护。待审批徽章依赖 Web 端槽位（`conversation.session.header.actions`，紧邻官方子代理下拉）；子代理 ask 在父会话行的「待审批」黄点走平台 pending 投影（precedence -1 的影子交互，永不遮蔽官方审批卡与本插件卡片），不依赖额外槽位。
+- composer 档位选择框与会话页「白名单目录」视图依赖 Web 端槽位（`conversation.input.left` / `conversation.view`，用 `@deepseek-ai/dsh-client-ui-primitives` 渲染）；TUI 等无此界面时档位保持「仅工作区内」，白名单只能从设置页或询问卡片维护。待审批徽章依赖 Web 端槽位（`conversation.session.header.actions`，会话标题栏的动作区；0.2.2-rc.3 起官方「N 个子智能体」入口已迁进会话面板，徽章仍留在标题栏）；子代理 ask 在父会话行的「待审批」黄点走平台 pending 投影（precedence -1 的影子交互，永不遮蔽官方审批卡与本插件卡片），不依赖额外槽位。
 - 档位的读写口径是**工具级**的：shell（`bash`/`pwsh`）命令内无法静态分辨读写，一律按写处理（「工作区外只读」下 shell 越界照弹）；`scanAllTools` 覆盖的未知工具同样保守按写。
 - 沙箱执行约束全部沿用官方（含 win32 的 ACL 受限令牌 runner 与 `dsh-fs-sandbox` 写围栏）：本插件只在工具层加门禁，不改动任何沙箱后端。
 - 会话档位的持久化尽力而为（ignorable 插件记录 + 进程内权威 + 下一次 turn 内补写）；极端丢失时门禁自动恢复为该**血缘**的初值（fail-safe）：回「仅工作区内」——任何情况都不会自动放宽到初值之上。记录只写在血缘根会话的日志上，子会话日志里历史遗留的旧定格记录不再参与读值（方向是收紧，以根为准）。
@@ -318,7 +318,7 @@ node scripts/verify-scanner.ts   # 词法扫描用例（POSIX + Windows，含误
 node scripts/verify-allow-command.ts  # /wo-allow 目录解析用例（家目录展开、绝对路径判定、归一化）
 node scripts/verify-learn.ts     # 无感学习层用例（判决分类、形态签名、归纳回撤、L2 意图自动通过、LLM 组规则、可选服务经 ctx.get 的源码看守、fail-safe 降级）
 node scripts/verify-session-cleanup.ts  # 孤儿会话白名单目录清理用例（已知 id 集合、宽限期、fail-safe）
-node scripts/check-compat.ts     # 对本机 dsh 安装做契约自检
+node scripts/check-compat.ts     # 对本机 dsh 安装做契约自检（`--root <node_modules 目录>` 可核对未安装的 dsh）
 ```
 
 实现结构：源码在 `src/`（TypeScript/TSX，strict 类型检查进 build 链）、构建产物在 `lib/`（`pnpm build` 生成，随 git 分发）。`src/host/scanner.ts`（纯词法扫描 + 读写口径 `toolAccessKind` + DSH_HOME 解析 + MSYS 盘符归一 `toWindowsSpelling`，可独立测试）、`src/host/ask.ts`（三键会合点与回退链）、`src/host/approval-compat.ts`（官方审批瀑布封装）、`src/host/session-state.ts`（会话档位三态与审计记录）、`src/host/session-whitelist.ts`（会话级白名单的文件持久化与迁移）、`src/host/session-cleanup.ts`（孤儿会话白名单目录清理，可独立测试）、`src/host/allow-command.ts`（`/wo-allow` 命令的目录解析，纯函数可独立测试）、`src/host/llm-bridge.ts`（可选宿主服务 `llm`/`agentDefaultModel` 的 `ctx.get()` 桥接，可独立测试）、`src/host/remote-service.ts`（client→host 管理 RPC）、`src/host/index.ts`（门禁装配）、`src/client/**`（React TSX 源码：设置页、composer 会话档位选择框、会话页「白名单目录」视图、会话标题栏待审批徽章与父会话行黄点，UI 组件用 `@deepseek-ai/dsh-client-ui-primitives` 的 `Menu`/`Input`/`Button`，与官方权限选择器同款）→ 构建为单文件 `lib/client.js`。
@@ -339,5 +339,18 @@ node scripts/check-compat.ts     # 对本机 dsh 安装做契约自检
 - **T49：模型配置独立成「插件用模型」区块**——`llmModel` / `llmReasoningEffort` 从「学习与自动整理」面板里移出来，成为设置页一个**独立区块**「插件用模型」，语义明确为**插件级通用模型**（插件内所有需要大模型的功能共用这一份：LLM 整理 + T48 超时二次复核）。显示名从「整理用模型」改为「插件用模型」，**字段名、类型与默认值一字未改**（仍是 `llmModel` / `llmReasoningEffort`，`"auto"` / `"default"`，写回仍走 `settings.mutate`），因此**升级不丢用户已选模型**、无需迁移；文案键 `learn.model` 被 `pluginModel.*` 取代（旧键删除，学习面板留一行「本面板的模型取自上方的『插件用模型』」指引）。
 - 管理 RPC 有变更（若你有脚本直调 `workspaceOnly/*`）：`setBypass(sessionId, enabled)` → `setScope(sessionId, scope)`（`scope` ∈ `workspace` / `outside-read` / `outside-write`），新增 `addGlobalAlways(dir)`，`snapshot` 的 `sessions[]` 由 `bypass: boolean` 改为 `scope: string`。
 - 管理 RPC 的 `args` 字段名（`sessionId`/`scope`/`dir`/`entry`/`requestId`/`choice`）即各方法的 wire 契约，由插件注册的 strict 调用描述符固定（此前源码签名推断的方式在压缩产物上会全部报 `args fields do not match the descriptor`）；改方法签名或调用载荷后跑 `node scripts/verify-remote-service.ts` 核对三方一致。
+
+## 升级说明（dsh 0.3.0-rc.1 适配）
+
+门禁语义、Config 字段形状、管理 RPC、`learn.sqlite3` schema 与 `sessions/<id>/whitelist.json` 格式**全部不变**；本次只跟进 dsh 平台侧的契约迁移：
+
+- **插件记录通道换包**：`appendPluginRecord`/`pluginRecordOf` 随 `Session` 实现从 `@deepseek-ai/dsh-session` 迁到 **`@deepseek-ai/dsh-session-store`**（0.2.3-alpha.3 起 `dsh-session` 只留事件与类型定义、不再是插件）。会话档位与审计记录的读写路径不变，已发布会话无需迁移。
+- **工作区根改跟会话当前目录**：门禁边界取 `ctx.workingDirectory.get(session)`（与 `dsh-sandbox-policy` 同一口径），`session.header.cwd` 只作回落。会话经 `workspace-root/change` 换目录（worktree 等）后，门禁边界跟着走——此前会把新目录当外部多问、把旧目录当内部放行。
+- **模型目录端点迁移**：设置页「学习与自动整理」的模型下拉改读 `remote.models.catalog()`（0.2.3-alpha.3 起模型目录归 `models` Remote 命名空间）；旧宿主仍回落 `remote.session.modelCatalog()`，两版都能取到目录。
+- **权限叙述换来源**：`systemPrompt.context` 的会话从 `context.session` 取（0.3.0-rc.1 的 `AssembleContext` 新增该字段；旧版本只有 `agent.session`，两者都读），并标 `required: true`——composition 关掉可选运行时上下文时这段权限叙述仍会进系统提示。
+- **deny 的结构化错误补 `name`**：`info` 同时带 `name`（工具名）与 `code`（`workspace-only/<cause>`），与 `dsh-tools` 的 `ToolErrorInfo` 必填形状一致。
+- **`renamePresetLabel` 广播目录失效**：改名后 `emit("permission-presets/catalog-changed")`，已连接客户端不再显示旧标签。
+- **「关闭=工具不可见」改动态注册**（T48/T51）：0.3.0-rc.1 的 `ctx.tools.register(tool)` 是单参、注册期 `when` 条件已移除（`tool-registry-roots`：step-time 工具条件改为「由 provider 按 Agent 提供」），多传的第二参会被**静默忽略**——那会让二次审批工具在开关关闭时仍然可见。现改为按开关**动态注册/撤销**（设置写回触发同步），语义仍是「关闭 = 对 agent 完全不可见」。
+- **Node 要求**：dsh 0.3 起要求 Node `^24.22.3 || >=26.13.1`（`engines` 已同步）。
 
 设计与 DSH 运行时契约详见 [`docs/increment-plan.md`](docs/increment-plan.md)（含实现中发现的契约出入记录）。

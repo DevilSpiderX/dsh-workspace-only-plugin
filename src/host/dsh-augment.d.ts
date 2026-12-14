@@ -21,8 +21,13 @@ export interface PreExecuteCall {
     readonly signal?: AbortSignal | undefined;
 }
 
-/** deny 的结构化错误身份（字面复刻 `dsh-tools` 的 `ToolErrorInfo` 最小形状）：`code` 是 agent 可感知的稳定错误码。 */
+/**
+ * deny 的结构化错误身份（字面复刻 `dsh-tools` 的 `ToolErrorInfo` 最小形状）：
+ * `name` 是产生该错误的工具名、`code` 是 agent 可感知的稳定错误码，两者都是
+ * 0.3.0-rc.1 的必填项（0.2.2 起即如此）。
+ */
 export interface PreExecuteErrorInfo {
+    readonly name: string;
     readonly code: string;
     readonly [key: string]: unknown;
 }
@@ -88,9 +93,12 @@ export interface ToolsRegistrationDefinition {
 }
 
 /**
- * 注册选项（`ToolRegistrationOptions` 的最小复刻，T48）：`when` 决定该工具是否
- * 参与本步——false 时**既不进 schema 投影也不进分发**，正是"开关关闭时工具对
- * agent 不可见"的实现点。
+ * 注册选项（`ToolRegistrationOptions` 的最小复刻，T48）：**0.3.0-rc.1 已移除**
+ * ——`ctx.tools.register(tool)` 变成单参，注册期 `when` 条件不再存在
+ * （`tool-registry-roots`：step-time 工具条件改为「由 provider 按 Agent 提供」）。
+ * 保留本类型只为了让「0.2.x 上还可能有 when」这件事在类型层可读；0.3 上多传的
+ * 第二参会被**静默忽略**，所以装配层改用「按开关动态注册/撤销」实现「关闭 =
+ * 对 agent 不可见」（见 `index.ts` 的 `syncSecondOpinionTool`）。
  */
 export interface ToolsRegistrationOptions {
     readonly when?: ((context: unknown) => boolean | Promise<boolean>) | undefined;
@@ -100,6 +108,8 @@ declare module "@deepseek-ai/cordis" {
     interface Events {
         /** 转发事件白名单上的 `settings/document-updated`（携带 ask 载荷 / askDone 撤卡）。 */
         "settings/document-updated"(source: string, payload: unknown): void;
+        /** 权限预设目录变化（`dsh-permission-presets` 的失效信号，`renamePresetLabel` 用）。 */
+        "permission-presets/catalog-changed"(): void;
         /** 工具执行前的门禁 waterfall（`next()` 放行到下一环）。 */
         "tools/pre-execute"(exec: PreExecuteCall, next: () => PreExecuteVerdict | Promise<PreExecuteVerdict>): PreExecuteVerdict | Promise<PreExecuteVerdict>;
     }
@@ -109,7 +119,13 @@ declare module "@deepseek-ai/cordis" {
             context(entry: {
                 name: string;
                 order: number;
-                text: (context: {readonly agent?: {readonly session?: Session | undefined} | undefined}) => string;
+                required?: boolean;
+                text: (context: {
+                    /** 0.3.0-rc.1 起由系统提示装配直接给出当前会话。 */
+                    readonly session?: Session | undefined;
+                    /** 更早版本只有经 `dsh-agent` 声明合并进来的 agent。 */
+                    readonly agent?: {readonly session?: Session | undefined} | undefined;
+                }) => string;
             }): unknown;
         };
         /** 权限预设表（`dsh-user-approval` 的注入服务）：key = 预设模式名。 */
@@ -140,7 +156,7 @@ declare module "@deepseek-ai/cordis" {
          * `tools` 保证（本插件已 inject），因此这里用必有成员而不是可选。
          */
         tools: {
-            register(definition: ToolsRegistrationDefinition, options?: ToolsRegistrationOptions): () => void;
+            register(definition: ToolsRegistrationDefinition): () => void;
         };
     }
 }
