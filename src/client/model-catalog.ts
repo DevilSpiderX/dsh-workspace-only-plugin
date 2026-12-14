@@ -1,9 +1,10 @@
 /**
  * 模型目录解析（纯函数、无 React 依赖，可单测）。
  *
- * 契约（dsh `remote.session.modelCatalog()`，T39-fix）：响应是**结果包裹**
- * `{ok: true, value: ModelCatalog}`（官方 subagent-model-selection-card-controller
- * 用 `response.ok`/`response.value.groups` 解包）；裸 ModelCatalog 形态也兼容。
+ * 契约（dsh `remote.models.catalog()`，0.3.0-rc.1）：响应是**结果包裹**
+ * `{ok: true, value: ModelCatalog}`（官方 `ui-model-selection` 用
+ * `response.ok`/`response.value.groups` 解包；0.2.x 的
+ * `remote.session.modelCatalog()` 同形，裸 ModelCatalog 形态也兼容）。
  * `ModelReasoningEffort` 是对象 `{id, name, description?}`——下拉 value 用 `effort.id`、
  * label 用 `effort.name`，`defaultEffort` 按 effort **id** 匹配（原实现按 string[] 过滤全丢）。
  */

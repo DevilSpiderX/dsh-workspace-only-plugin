@@ -12,9 +12,10 @@
  * 只校验这几个字段与 `output` 的形状（见 dsh-tools 的 `register()`）。
  *
  * 两条硬约束（验收项 1）：
- * 1. **开关关闭时工具不得出现在 agent 可见的工具列表里** —— 由装配层的
- *    `ctx.tools.register(def, {when})` 承担（`when` 为 false 时既不进 schema 投影、
- *    也不进分发）。
+ * 1. **开关关闭时工具不得出现在 agent 可见的工具列表里** —— 由装配层按开关
+ *    **动态注册/撤销**承担（`index.ts` 的 `syncSecondOpinionTool`）：0.3.0-rc.1 的
+ *    `ctx.tools.register(tool)` 是单参、注册期 `when` 条件已移除，所以可见性
+ *    用「是否注册」表达；多传的第二参会被静默忽略，别再改回 `{when}`。
  * 2. **即使代码内部直接调用 `execute()`，也必须立即 return** —— 因此这里是
  *    `execute` 的第一条语句判断开关，早于任何 LLM 请求与任何 sqlite 写入。
  */

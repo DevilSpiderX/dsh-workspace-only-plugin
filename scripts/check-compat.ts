@@ -24,6 +24,16 @@
  *  15. `dsh-commands` 命令面（T30）：`/wo-allow` 注册依赖 definition 形状
  *      （`input.hint`/`handler`）、CommandResult 词汇（success/error）与
  *      `command/run`/`command/done` 生命周期。
+ *  16. `dsh-tools` 工具注册面（T48）：二次审批工具依赖 `ctx.tools.register()`
+ *      与 `when` 条件形状。
+ *  17. 工作区根语义（0.3.0-rc.1）：门禁边界取 `ctx.workingDirectory.get(session)`，
+ *      与 `dsh-sandbox-policy` 同一口径（包缺席时回落 `session.header.cwd`）。
+ *  18. 模型目录端点（T39-fix）：0.2.3-alpha.3 起从 `remote.session.modelCatalog()`
+ *      迁到 `models` 命名空间的 `catalog()`，插件双路回退。
+ *
+ * 探测按安装版本自适应：新版（0.3.0-rc.1+）与旧版（0.2.2-rc.x）都要能通过，
+ * 只有真正的契约漂移才报红。核对**尚未安装**的 dsh 时用 `--root <node_modules 目录>`
+ * （显式源根，优先级最高）。
  */
 import {closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync} from "node:fs";
 import {homedir} from "node:os";
@@ -169,9 +179,26 @@ interface SourceRoot {
     base: string;
 }
 
+/**
+ * 冻结模块表里是否登记了 `id`：包根写法与 `<id>/client` 写法都算在表里
+ * （0.3.0-rc.1 起官方 bundle 统一用 `<pkg>/client`，两种 specifier 解析到同一
+ * 份导出）。正则带引号边界，避免 `react` 命中 `react-dom` 这类子串。
+ */
+function moduleTableHas(text: string, id: string): boolean {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`["'\`]${escaped}(?:/client)?["'\`]`, "u").test(text);
+}
+
 /** 可解析 `@deepseek-ai/<pkg>` 源码的候选根目录。 */
 function candidateRoots(): SourceRoot[] {
     const roots: SourceRoot[] = [];
+    // `--root <node_modules 目录>`：显式指定源根，放在最前（优先级最高），用于
+    // 核对一份尚未安装的 dsh（源码 checkout 的 pack 产物、profile 快照等）。
+    const rootArg = process.argv.indexOf("--root");
+    const explicitRoot = rootArg >= 0 ? process.argv[rootArg + 1] : void 0;
+    if (typeof explicitRoot === "string" && explicitRoot !== "" && existsSync(join(explicitRoot, "@deepseek-ai"))) {
+        roots.push({kind: "dir", base: join(explicitRoot, "@deepseek-ai")});
+    }
     const asarArg = process.argv.indexOf("--asar");
     const explicit = asarArg >= 0 ? process.argv[asarArg + 1] : void 0;
     const asars = [
@@ -256,18 +283,26 @@ function main(): void {
         }
     }
 
-    // 3. dsh-session：插件记录通道与已知事件类型。
+    // 3. 插件记录通道。0.2.3-alpha.3 起 `@deepseek-ai/dsh-session` 不再是插件、
+    //    只留事件与类型定义；`appendPluginRecord`/`pluginRecordOf` 随 Session 实现
+    //    搬进 `@deepseek-ai/dsh-session-store`。两处都探、按安装版本自适应：
+    //    新版查 session-store，旧版（无该包）回落 dsh-session。
     {
-        const found = locate("dsh-session", "lib/index.js", roots);
-        if (found === void 0) {
-            record(false, "dsh-session present", "package not found in any source root");
+        const store = locateLibs("dsh-session-store", roots);
+        const session = locateLibs("dsh-session", roots);
+        const channel = store ?? session;
+        if (channel === void 0) {
+            record(false, "plugin-record channel", "neither dsh-session-store nor dsh-session found in any source root");
         } else {
-            const shapes = ["function appendPluginRecord", "function pluginRecordOf", "isPluginRecordType", "ignorable: true"];
-            const gone = shapes.filter((needle) => !found.text.includes(needle));
-            record(gone.length === 0, "plugin-record channel", gone.length === 0 ? void 0 : `plugin-record API drifted in ${found.origin}: missing ${gone.join(", ")} — lib/session-state.js must be revisited`);
+            const shapes = ["appendPluginRecord", "pluginRecordOf", "isPluginRecordType"];
+            const gone = shapes.filter((needle) => !channel.text.includes(needle));
+            record(gone.length === 0, "plugin-record channel", gone.length === 0 ? void 0 : `plugin-record API drifted in ${channel.origin}: missing ${gone.join(", ")} — lib/session-state.js must be revisited (0.3 moved these into @deepseek-ai/dsh-session-store)`);
+            record(channel.text.includes("ignorable"), "ignorable plugin records", `the ignorable envelope marker is gone from ${channel.origin}; plugin records stop being readable`);
+        }
+        if (session !== void 0) {
             const events = ['"sandbox/mode"', '"approval/asked"', '"approval/decided"'];
-            const goneEvents = events.filter((needle) => !found.text.includes(needle));
-            record(goneEvents.length === 0, "known session event types", goneEvents.length === 0 ? void 0 : `session event vocabulary drifted in ${found.origin}: missing ${goneEvents.join(", ")}`);
+            const goneEvents = events.filter((needle) => !session.text.includes(needle));
+            record(goneEvents.length === 0, "known session event types", goneEvents.length === 0 ? void 0 : `session event vocabulary drifted in ${session.origin}: missing ${goneEvents.join(", ")}`);
         }
     }
 
@@ -305,22 +340,37 @@ function main(): void {
         }
     }
 
-    // 8. client 模块表：lib/client.js 中每个 `require()` 都必须是某个已发布
-    //    client bundle 已经请求过的模块。浏览器模块表是冻结的（PLATFORM_MODULES +
-    //    声明的 dsh.client.external），因此已发布 bundle 都没请求过的 id 会导致
-    //    插件激活被拒。
+    // 8. client 模块表：插件 bundle 的每个 `require()` 目标都必须在冻结的浏览器
+    //    模块表里（`dsh-client-web` 的 `PLATFORM_MODULES` + 声明的
+    //    `dsh.client.external`），否则插件激活被拒。
+    //
+    //    0.3.0-rc.1 起判据换源：官方 client bundle 改用 `<pkg>/client` specifier
+    //    （`client-packages-dynamic-plugins`），"已发布 bundle 请求过该 id" 的
+    //    基线抓取会取空集；而插件产物是 oxc 全压缩，`factory: (require)` 的参数名
+    //    被 mangle 成 `e`，`require("...")` 正则在自家产物上也取空集（空真通过）。
+    //    因此新版直接对模块表真源做**确定性 id 清单**核对：插件只请求
+    //    react / react/jsx-runtime / @deepseek-ai/dsh-client-ui-primitives，
+    //    逐个在模块表文本里找（包根或 `<id>/client` 两种写法都算在表里）。
+    //    旧安装（无 `dsh-client-web`）回落原来的基线判据。
     {
-        const baselineOwners = ["dsh-client-ui-layout", "dsh-client-ui-chat", "dsh-client-locale", "dsh-client-ui-conversation"];
-        const baseline = new Set<string>();
-        for (const pkg of baselineOwners) {
-            const found = locate(pkg, "lib/client.js", roots);
-            if (found === void 0) continue;
-            for (const match of found.text.matchAll(/require\("([^"]+)"\)/g)) baseline.add(match[1]);
+        const table = locateLibs("dsh-client-web", roots);
+        if (table !== void 0) {
+            const requested = ["react", "react/jsx-runtime", "@deepseek-ai/dsh-client-ui-primitives"];
+            const missing = requested.filter((id) => !moduleTableHas(table.text, id));
+            record(missing.length === 0, "client module table requests", missing.length === 0 ? void 0 : `the frozen platform module table in ${table.origin} does not list ${missing.map((value) => JSON.stringify(value)).join(", ")} — lib/client.js cannot resolve it (vite external whitelist must match)`);
+        } else {
+            const baselineOwners = ["dsh-client-ui-layout", "dsh-client-ui-chat", "dsh-client-locale", "dsh-client-ui-conversation"];
+            const baseline = new Set<string>();
+            for (const pkg of baselineOwners) {
+                const found = locate(pkg, "lib/client.js", roots);
+                if (found === void 0) continue;
+                for (const match of found.text.matchAll(/require\(["'`]([^"'`]+)["'`]\)/g)) baseline.add(match[1]);
+            }
+            const mine = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
+            const requested = [...mine.matchAll(/require\(["'`]([^"'`]+)["'`]\)/g)].map((match) => match[1]);
+            const unknown = requested.filter((spec) => !baseline.has(spec));
+            record(baseline.size > 0 && unknown.length === 0, "client module table requests", baseline.size === 0 ? "no shipped client bundle found to derive the platform seed baseline" : unknown.length === 0 ? void 0 : `lib/client.js requires ${unknown.map((value) => JSON.stringify(value)).join(", ")} which no shipped client bundle requests — likely absent from the frozen platform module table (dsh-client-modules README: PLATFORM_MODULES + dsh.client.external)`);
         }
-        const mine = readFileSync(new URL("../lib/client.js", import.meta.url), "utf8");
-        const requested = [...mine.matchAll(/require\("([^"]+)"\)/g)].map((match) => match[1]);
-        const unknown = requested.filter((spec) => !baseline.has(spec));
-        record(baseline.size > 0 && unknown.length === 0, "client module table requests", baseline.size === 0 ? "no shipped client bundle found to derive the platform seed baseline" : unknown.length === 0 ? void 0 : `lib/client.js requires ${unknown.map((value) => JSON.stringify(value)).join(", ")} which no shipped client bundle requests — likely absent from the frozen platform module table (dsh-client-modules README: PLATFORM_MODULES + dsh.client.external)`);
     }
 
     // 11. dsh-sandbox / dsh-sandbox-policy 升权语义（任务 T1）：同档位不弹窗放行、
@@ -331,7 +381,9 @@ function main(): void {
         if (found === void 0) {
             record(false, "escalation semantics (T1)", "dsh-sandbox not found in any source root — the T1 skip condition cannot be verified");
         } else {
-            const shapes = ["const WIDER_MODES", "const ESCALATION_TARGETS", "if (mode === effectiveMode) return effectiveMode;", "function validateEscalationArgs"];
+            // 0.3.0-rc.1 把首行扩成 `mode === effectiveMode || WIDER_MODES[mode].includes(effectiveMode)`
+            // （更窄的请求同样零弹窗），因此只钉「同档位比较 + 返回当前档位」这一语义。
+            const shapes = ["WIDER_MODES", "ESCALATION_TARGETS", "mode === effectiveMode", "return effectiveMode", "validateEscalationArgs"];
             const policyShapes = policy === void 0 ? ['"sandboxPolicy" service'] : ['super(ctx, "sandboxPolicy")', "overrideOf"];
             const gone = [...shapes.filter((needle) => !found.text.includes(needle)), ...(policy === void 0 ? policyShapes : policyShapes.filter((needle) => !policy.text.includes(needle)))];
             record(gone.length === 0, "escalation semantics (T1)", gone.length === 0 ? void 0 : `escalation contract drifted: missing ${gone.join(", ")} — re-verify the lib/index.js skip condition before trusting it`);
@@ -366,24 +418,28 @@ function main(): void {
         const gone = checks.filter(([found, needle]) => found === void 0 || !found.text.includes(needle));
         record(gone.length === 0, "notice surface contracts (T13)", gone.length === 0 ? void 0 : `T13 contract drifted: ${gone.map(([found, needle, why]) => `${found === void 0 ? "package missing" : `no ${needle}`} — ${why}`).join("; ")}`);
     }
-    // 14. 共享 UI 原语以 shell seed 形态内联在冻结模块表中
-    //     （`PLATFORM_MODULES` + `seed.ts` 内联 `dsh-client-ui-primitives`；
-    //     app.asar 的 node_modules 里没有独立包，包路径探测会把活模块误报为
-    //     已消失）。模块表的验证方式与探测 8 相同：已发布 client bundle 必须
-    //     请求该 id——没有任何已发布 bundle 请求过的模块不在表中，插件 bundle
-    //     无法解析它。（T19 起 Toast 原语不再使用，但包仍被控件与图标引用。）
+    // 14. 共享 UI 原语在冻结模块表里。0.3.0-rc.1 的模块表是显式清单
+    //     （`dsh-client-web` 的 `PLATFORM_MODULES` 内置 `@deepseek-ai/dsh-client-ui-primitives`；
+    //     ui-primitives 自身以 `immediately: true` 的动态 Client 包登记），因此
+    //     直接查模块表文本。旧安装回落「某个已发布 bundle 请求过该 id」。
     {
-        const owners = ["dsh-client-ui-layout", "dsh-client-ui-chat", "dsh-client-locale", "dsh-client-ui-conversation", "dsh-client-ui-workspace"];
-        let seeded = false;
-        for (const pkg of owners) {
-            const found = locate(pkg, "lib/client.js", roots);
-            if (found === void 0) continue;
-            if ([...found.text.matchAll(/require\("([^"]+)"\)/g)].some((match) => match[1] === "@deepseek-ai/dsh-client-ui-primitives")) {
-                seeded = true;
-                break;
+        const table = locateLibs("dsh-client-web", roots);
+        if (table !== void 0) {
+            const seeded = moduleTableHas(table.text, "@deepseek-ai/dsh-client-ui-primitives");
+            record(seeded, "shared UI primitive seed", seeded ? void 0 : `${table.origin} does not seed @deepseek-ai/dsh-client-ui-primitives in the frozen module table — the plugin controls cannot resolve it`);
+        } else {
+            const owners = ["dsh-client-ui-layout", "dsh-client-ui-chat", "dsh-client-locale", "dsh-client-ui-conversation", "dsh-client-ui-workspace"];
+            let seeded = false;
+            for (const pkg of owners) {
+                const found = locate(pkg, "lib/client.js", roots);
+                if (found === void 0) continue;
+                if (found.text.includes("@deepseek-ai/dsh-client-ui-primitives")) {
+                    seeded = true;
+                    break;
+                }
             }
+            record(seeded, "shared UI primitive seed", seeded ? void 0 : "no shipped client bundle requests @deepseek-ai/dsh-client-ui-primitives — the shared UI primitives are missing from the frozen module table and the plugin controls cannot resolve them");
         }
-        record(seeded, "shared UI primitive seed", seeded ? void 0 : "no shipped client bundle requests @deepseek-ai/dsh-client-ui-primitives — the shared UI primitives are missing from the frozen module table and the plugin controls cannot resolve them");
     }
 
     // 15. dsh-commands 命令面（T30）：`/wo-allow` 走 `commands` 服务注册，
@@ -401,19 +457,54 @@ function main(): void {
         }
     }
 
-    // 16. dsh-tools 工具注册面（T48）：二次审批工具走 `ctx.tools.register()`
-    //     + `when` 条件（开关关闭时对 agent 不可见），definition 的 `output.render`
-    //     是注册期的硬校验。这条看守钉住那三处仍存在；词汇探测同样聚合 lib/
-    //     全部 chunk（拆包布局不是契约）。
+    // 16. dsh-tools 工具注册面（T48 / 0.3.0-rc.1 适配）：二次审批工具走
+    //     `ctx.tools.register()`，definition 的 `output.render` 是注册期的硬校验。
+    //     注册期的**条件注册**（0.2.x 的 `{when}`）在 0.3.0-rc.1 被移除
+    //     （`tool-registry-roots`：step-time 工具条件改为「由 provider 按 Agent
+    //     提供」），本插件因此改成「按开关动态注册/撤销」。所以这里接受两种形态：
+    //     旧版的 when 词汇（"cannot resolve availability of tool"）或新版的
+    //     单参注册（`register(tool) {`）——两种都不是契约漂移，缺了才报红。
+    //     词汇探测同样聚合 lib/ 全部 chunk（拆包布局不是契约）。
     {
         const found = locateLibs("dsh-tools", roots);
         if (found === void 0) {
             record(false, "tool registration surface (T48)", "dsh-tools lib/ not found in any source root — the second-opinion tool registration cannot be verified");
         } else {
-            const shapes = ["output.render", "cannot resolve availability of tool", "isConcurrencySafe", '"ABORTED_BEFORE_DISPATCH"'];
+            const shapes = ["output.render", "isConcurrencySafe", '"ABORTED_BEFORE_DISPATCH"'];
             const gone = shapes.filter((needle) => !found.text.includes(needle));
-            record(gone.length === 0, "tool registration surface (T48)", gone.length === 0 ? void 0 : `tool registration contract drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify lib/second-opinion-tool.js against ctx.tools.register()`);
+            const conditional = found.text.includes("cannot resolve availability of tool");
+            const singleParam = /register\(\w+\)\s*\{/u.test(found.text);
+            record(gone.length === 0 && (conditional || singleParam), "tool registration surface (T48)", gone.length > 0 ? `tool registration contract drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify lib/second-opinion-tool.js against ctx.tools.register()` : conditional || singleParam ? void 0 : `${found.origin} exposes neither the conditional-registration vocabulary (0.2.x when) nor a single-parameter register(tool) — ctx.tools.register() shape changed again`);
         }
+    }
+
+    // 17. 工作区根语义（0.3.0-rc.1）：门禁边界必须与平台同一口径。
+    //     平台自 0.3 起以 `ctx.workingDirectory.get(session)` 为会话当前目录
+    //     （`workspace-root/change` 可移动），`session.header.cwd` 只是创建时的
+    //     原始项目；`dsh-sandbox-policy` 的写法是 `workingDirectory.get(session) ?? header.cwd`。
+    //     本插件的 `workspaceRootOf` 同款。包不存在（旧安装）时门禁回落到
+    //     `header.cwd`，与旧行为一致——记为通过并说明。
+    {
+        const found = locateLibs("dsh-working-directory", roots);
+        if (found === void 0) {
+            record(true, "working root surface", void 0);
+            console.log("  note: dsh-working-directory absent — the gate falls back to session.header.cwd");
+        } else {
+            const gone = ["workingDirectory", "get(session"].filter((needle) => !found.text.includes(needle));
+            record(gone.length === 0, "working root surface", gone.length === 0 ? void 0 : `working-directory contract drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify workspaceRootOf in lib/index.js (0.3 gate root must follow the Session's working directory)`);
+        }
+    }
+
+    // 18. 模型目录端点（任务 T39-fix）：0.2.3-alpha.3 起从
+    //     `remote.session.modelCatalog()` 搬到 `models` 命名空间的 `catalog()`。
+    //     插件双路回退（先 models 再 session），两处都没有才算断——那时设置页的
+    //     模型下拉只剩「跟随当前模型」。
+    {
+        const models = locateLibs("dsh-api-settings-controller", roots);
+        const legacy = locateLibs("dsh-api-session-controller", roots);
+        const hasModels = models !== void 0 && models.text.includes("catalog") && (models.text.includes("'models'") || models.text.includes('"models"'));
+        const hasLegacy = legacy !== void 0 && legacy.text.includes("modelCatalog");
+        record(hasModels || hasLegacy, "model catalog endpoint", hasModels || hasLegacy ? void 0 : "neither models/catalog nor session/modelCatalog is present — the settings sheet can only offer 「跟随当前模型」 (lib/model-catalog.js contract)");
     }
 
     for (const title of passes) console.log(`PASS  ${title}`);
@@ -423,7 +514,7 @@ function main(): void {
     }
     console.log(`${passes.length}/${passes.length + failures.length} probes passed`);
     if (failures.length > 0) {
-        console.log("check-compat: dsh drifted from the verified 0.2.1-rc.5 contracts — see the differences above before trusting the gate.");
+        console.log("check-compat: dsh drifted from the verified contracts — see the differences above before trusting the gate.");
         process.exitCode = 1;
     }
 }
