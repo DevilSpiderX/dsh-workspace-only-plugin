@@ -27,7 +27,7 @@ export interface SectionProps {
     runLlmTidy: () => Promise<unknown>;
     /** 任务 T45：删除一条 LLM 整理产出的组规则。 */
     removeLlmGroupRule: (id: string) => unknown;
-    /** 任务 T39：模型目录（`remote.session.modelCatalog()`），供模型下拉。 */
+    /** 任务 T39：模型目录（0.3.0-rc.1 走 `ctx.get("remote.models")`，旧宿主回落 session），供模型下拉。 */
     modelCatalog: () => Promise<unknown>;
     useWorkspaceOnly: (selector: (snapshot: SettingsState) => SettingsState) => SettingsState;
     t: TranslateFn;

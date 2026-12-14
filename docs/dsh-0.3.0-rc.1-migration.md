@@ -72,3 +72,15 @@ node scripts/verify-remote-service.ts
 node scripts/check-compat.ts                                            # 本机旧安装
 node scripts/check-compat.ts --root tmp\compat\profiles\probe\node_modules  # 0.3.0-rc.1
 ```
+
+## 真机冒烟：设置页「模型列表加载失败」（T52 修复）
+
+本机升级到 0.3.0-rc.1 后，设置页出现「模型列表加载失败，暂时只能跟随当前模型」。根因**不是**平台契约漂移，而是 cordis 的上下文访问语义：
+
+- `ctx.remote.models` 的 `models` 是客户端命名空间服务（`remote.models`）；**未在插件 `inject` 里声明**时，访问会**抛错**（`cannot get property "models" without inject`，见 `vendor/cordis/src/reflect.ts` 的 proxy get），而不是返回 `undefined`；
+- 该异常被设置卡的 `try/catch` 吞掉，界面上只剩兜底文案，控制台也看不到根因；
+- 又不能把 `remote.models` 加进 `inject`：旧宿主（0.2.x）没有该服务，客户端插件会因缺依赖**整体不激活**。
+
+修复：改经 `ctx.get("remote.models")`（无 inject 要求、缺失返回 `undefined`），回落 `ctx.get("remote.session")`；`verify-remote-service.ts` 新增第 4 组源码看守（`src/client/index.tsx` 必须含 `ctx.get?.("remote.models")`，且不得出现 `ctx.remote` 直读 `models`）。
+
+教训：**静态契约核对覆盖不到「cordis 服务可见性语义」**——同类写法在 0.2 能跑，只是因为对应命名空间恰好写在 `inject` 里。真机冒烟不可跳过。
