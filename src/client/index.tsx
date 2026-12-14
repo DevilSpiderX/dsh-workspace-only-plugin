@@ -72,6 +72,12 @@ export interface ClientContext {
     remote: RemoteWithSettings & {
         $on(event: string, listener: (ns: string, extra: DocumentUpdatedExtra | undefined) => void): () => void;
     };
+    /**
+     * cordis 的「无 inject 要求」服务读取（`reflect.ts`）：服务缺失返回 `undefined`。
+     * 用于**可选**命名空间（`remote.models` 只在 0.3+ 存在）——直接读 `remote` 的
+     * `models` 属性会抛 `cannot get property "models" without inject`。
+     */
+    get?(name: string): unknown;
     uiSession: {
         registerPendingInteraction(precedence: (interaction: {readonly source?: unknown} | undefined) => number): (interaction: PendingInteractionLike, onRemove: () => unknown) => () => void;
     };
@@ -104,19 +110,21 @@ function apply(ctx: ClientContext): void {
     const select = (enabled: boolean) => controller.select(enabled);
     // 任务 T39：模型目录取自平台的模型命名空间（与输入框模型下拉同一来源）。
     // 0.3.0-rc.1 起目录端点从 `remote.session.modelCatalog()` 迁到
-    // `remote.models.catalog()`（`models-remote` 升级条目：模型目录与登录默认值
-    // 归 `models` Remote 命名空间，旧端点已不存在）；旧宿主仍只有 session 面，
-    // 因此双路读取，谁在就用谁。稳定引用：进设置卡 useEffect 依赖，内联箭头会
-    // 每次渲染触发重拉。
+    // `models` 命名空间的 `catalog()`（`models-remote` 升级条目）。
+    //
+    // **必须经 `ctx.get()` 取，绝不可直接读 `remote` 的 `models` 属性**：cordis 的
+    // ctx 对**未在 `inject` 里声明**的属性访问会直接抛
+    // `cannot get property "..." without inject`（`reflect.ts` 的 proxy get），
+    // 而这个异常恰好被设置卡的 `try/catch` 吃掉，症状是
+    // 「模型列表加载失败，暂时只能跟随当前模型」。
+    // 又不能在 `inject` 里加 `"remote.models"`——旧宿主（0.2.x）没有该服务，
+    // 声明后整个客户端插件会因缺依赖不激活。`ctx.get()` 是无 inject 要求的读取，
+    // 缺失返回 undefined，因此新旧宿主都能安全走「谁在就用谁」。
     const modelCatalog = (): Promise<unknown> => {
-        const remote = ctx.remote as {
-            models?: {catalog?: () => Promise<unknown>} | undefined;
-            session?: {modelCatalog?: () => Promise<unknown>} | undefined;
-        };
-        const models = remote.models;
+        const models = ctx.get?.("remote.models") as {catalog?: () => Promise<unknown>} | undefined;
         if (typeof models?.catalog === "function") return models.catalog();
-        // 旧宿主（0.2.x）的目录端点。
-        const session = remote.session;
+        // 旧宿主（0.2.x）的目录端点同样经 ctx.get（不依赖 inject 声明）。
+        const session = ctx.get?.("remote.session") as {modelCatalog?: () => Promise<unknown>} | undefined;
         if (typeof session?.modelCatalog === "function") return session.modelCatalog();
         return Promise.resolve(void 0);
     };

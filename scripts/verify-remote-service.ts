@@ -106,5 +106,20 @@ for (const file of ["src/client/settings-store.ts", "src/client/index.tsx"]) {
     }
 }
 
+// 4. 可选命名空间必须经 `ctx.get()` 读（0.3.0-rc.1 真机冒烟实锤）。
+//    cordis 的 ctx 对**未在 inject 里声明**的属性访问会抛
+//    `cannot get property "models" without inject`（`reflect.ts` 的 proxy get），
+//    而这个异常会被设置卡的 try/catch 吃掉，症状是「模型列表加载失败」。
+//    又不能把 `remote.models` 加进 inject：旧宿主（0.2.x）没有该服务，声明后
+//    整个客户端插件会因缺依赖不激活。`ctx.get()` 无 inject 要求、缺失返回
+//    undefined，是唯一同时满足新旧宿主的写法。
+{
+    const clientSource = read("src/client/index.tsx");
+    check(typeof clientSource === "string" && /ctx\.get\?\.\("remote\.models"\)/u.test(clientSource),
+        "src/client/index.tsx reads remote.models through ctx.get()");
+    check(/ctx\.remote\s*\??\.\s*models\b/u.test(clientSource) === false,
+        "src/client/index.tsx never touches ctx.remote.models directly (would throw without inject)");
+}
+
 console.log(`${pass}/${total} passed`);
 if (pass !== total) process.exitCode = 1;
