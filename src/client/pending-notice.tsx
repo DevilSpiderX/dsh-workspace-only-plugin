@@ -41,7 +41,10 @@ export function WorkspaceOnlyPendingBadge({sessionId, useSessions, usePending, o
     const visible = entries.filter((entry) => entry.parentSessionId === sessionId || (entry.sessionId !== void 0 && byId[entry.sessionId]?.parentId === sessionId));
     if (visible.length === 0) return null;
     const tip = [t("pending.tip", {n: visible.length}), ...visible.map((entry) => {
-        const label = (entry.sessionId !== void 0 ? byId[entry.sessionId]?.title : void 0) ?? entry.toolName;
+        // 0.3.0-rc.1 的列表行带必填 `displayTitle`（`title` 只是可选的原始标题）；
+        // 先读它，旧宿主没有该字段时回落到 `title`。
+        const row = entry.sessionId !== void 0 ? byId[entry.sessionId] : void 0;
+        const label = row?.displayTitle ?? row?.title ?? entry.toolName;
         return `${label} → ${entry.dir}`;
     })].join("\n");
     return (

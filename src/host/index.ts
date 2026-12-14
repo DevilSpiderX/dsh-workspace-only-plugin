@@ -229,6 +229,31 @@ const WIDER_MODES: Readonly<Record<string, readonly string[]>> = {
 const STANDING_MODES: ReadonlySet<string> = new Set(["read-only", "workspace-write", "danger-full-access"]);
 
 /**
+ * 会话当前的工作区根（0.3.0-rc.1 语义）。
+ *
+ * `session.header.cwd` 是**创建时**的原始项目目录，会话内经 `workspace-root/change`
+ * 可以换目录（worktree 等）；平台的沙箱围栏与 `sandboxPolicy.resolve()` 都以
+ * `ctx.workingDirectory.get(session)` 为当前根（`dsh-sandbox-policy` 自己就是
+ * `workingDirectory.get(session) ?? header.cwd`）。本插件必须与平台同一口径，
+ * 否则会话切换目录后门禁边界会错位：旧目录被当内部静默放行、新目录被当外部多问。
+ *
+ * 服务缺席（精简 composition）或抛错时回落 `header.cwd` —— 方向是**不放宽**：
+ * 原项目目录仍然是合法边界，不会凭空把外部目录认成内部。
+ */
+function workspaceRootOf(ctx: Context, session: Session | undefined): string | undefined {
+    if (session === void 0) return void 0;
+    try {
+        // workingDirectory 是可选注入服务，类型在未钉进 devDeps 的包里，按最小形状收窄。
+        const service = ctx.get("workingDirectory") as {get?: (session: Session) => unknown} | undefined;
+        const current = typeof service?.get === "function" ? service.get(session) : void 0;
+        if (typeof current === "string" && current !== "") return current;
+    } catch {
+        // 服务异常按缺席处理，回落 header。
+    }
+    return session.header?.cwd;
+}
+
+/**
  * 会话当前的沙箱模式，经 `ctx.sandboxPolicy.resolve({ session })` 获取
  * （与执行强制时调用的是同一个接口）。策略服务缺席或抛错时返回 `undefined` ——
  * 决策 D1：不确定时绝不跳过。
@@ -611,12 +636,19 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         }
     }
 
-    // 可选启用的 `workspace-write` 预设显示名改写。
+    // 可选启用的 `workspace-write` 预设显示名改写。改完要广播
+    // `permission-presets/catalog-changed`（平台目录缓存失效信号）：已连接的
+    // composition 只在收到该通知后重读目录，否则界面仍显示旧标签。
     if (config.renamePresetLabel === true) {
         const presets = ctx.permissionPresets.presets;
         const preset = presets["workspace-write"];
         if (Object.hasOwn(presets, "workspace-write") && preset !== void 0) {
             preset.name = "Write Only";
+            try {
+                ctx.emit("permission-presets/catalog-changed");
+            } catch {
+                // 通知丢了下一次目录刷新会补上；改名本身已生效。
+            }
         }
     }
 
@@ -641,8 +673,14 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         // 排在平台的 sandbox:policy（110）/ approval:policy（115）与委派条款
         // （120/125）之后，这样这一段读起来是权限的最后 —— 也是最终 —— 话语权。
         order: 126,
+        // 这是权限叙述，不是可选的运行时杂项：composition 关掉
+        // `includeRuntimeContext` 时也必须留下（0.3.0-rc.1 的 `required`）。
+        required: true,
         text: (context) => {
-            const session = context.agent?.session;
+            // 0.3.0-rc.1 的 AssembleContext 带 `session`；更早版本只有经
+            // `@deepseek-ai/dsh-agent` 声明合并进来的 `agent`，两者都读，
+            // 拿不到会话就不叙述（fail-safe：叙述只是提示，门禁本身不看它）。
+            const session = context.session ?? context.agent?.session;
             if (session === void 0 || !isEnabled()) return "";
             const scope = sessionScope(session, resolveParent);
             return narrationFor(scope, activeAlwaysDirs(session), secondOpinionOn());
@@ -734,23 +772,62 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             return typeof value === "string" && value.length > 0 ? value : "default";
         }
     });
-    // 工具注册：`when` 是"开关关闭时对 agent 不可见"的实现点（false 时既不进
-    // schema 投影、也不进分发）。`ctx.tools` 是注入服务（`inject` 已含 `tools`）。
+    // 工具注册（T48 / dsh 0.3.0-rc.1 适配）：「开关关闭时对 agent 完全不可见」的
+    // 实现点。0.2.x 用 `ctx.tools.register(def, {when})` 的条件注册；0.3.0-rc.1 的
+    // `register(tool)` 是**单参**、注册期 `when` 已移除（`tool-registry-roots` 升级
+    // 条目：step-time 工具条件改为「由 provider 按 Agent 提供」），多传的第二参会被
+    // 静默忽略——那会让「关闭 = 不可见」悄悄失效。因此这里改成**动态注册/撤销**：
+    // 开关为真时注册、为假时撤销，设置写回后重新同步，语义不变且不需要 per-agent 钩子。
     //
-    // 注册失败（极简 composition 上 tools 服务缺席/形状不同）必须**只**让二次
-    // 审批不可用，绝不能让 apply 抛出——那会让整个门禁失效（fail-open）。因此
-    // 这里 catch 后降级：工具不存在 == 功能不可用，门禁照旧 fail-closed。
-    try {
-        ctx.tools.register(createSecondOpinionTool({
-            enabled: secondOpinionOn,
-            service: secondOpinion,
-            // 令牌与拒绝登记都绑会话血缘根：主会话及其子代理共享，不同主会话隔离
-            //（与 T20 白名单/档位同一作用域语义）。
-            resolveRoot: (session) => rootSessionIdOf(session as Session | undefined, resolveParent) ?? ""
-        }), {when: () => secondOpinionOn()});
-    } catch (error) {
-        console.warn("[workspace-only] second-opinion tool registration failed; the gate is unaffected", error);
-    }
+    // `ctx.tools` 是注入服务（`inject` 已含 `tools`）。注册失败（极简 composition 上
+    // tools 服务缺席/形状不同）必须**只**让二次审批不可用，绝不能让 apply 抛出——
+    // 那会让整个门禁失效（fail-open）。因此 catch 后降级：工具不存在 == 功能不可用，
+    // 门禁照旧 fail-closed。
+    let disposeSecondOpinionTool: (() => void) | undefined;
+    const syncSecondOpinionTool = (): void => {
+        const shouldOffer = secondOpinionOn();
+        if (shouldOffer && disposeSecondOpinionTool === void 0) {
+            try {
+                disposeSecondOpinionTool = ctx.tools.register(createSecondOpinionTool({
+                    enabled: secondOpinionOn,
+                    service: secondOpinion,
+                    // 令牌与拒绝登记都绑会话血缘根：主会话及其子代理共享，不同主会话隔离
+                    //（与 T20 白名单/档位同一作用域语义）。
+                    resolveRoot: (session) => rootSessionIdOf(session as Session | undefined, resolveParent) ?? ""
+                }));
+            } catch (error) {
+                disposeSecondOpinionTool = void 0;
+                console.warn("[workspace-only] second-opinion tool registration failed; the gate is unaffected", error);
+            }
+            return;
+        }
+        if (!shouldOffer && disposeSecondOpinionTool !== void 0) {
+            const dispose = disposeSecondOpinionTool;
+            disposeSecondOpinionTool = void 0;
+            try {
+                dispose();
+            } catch {
+                // 已随 fiber 释放。
+            }
+        }
+    };
+    syncSecondOpinionTool();
+    // 两个开关（`enabled` / `llmSecondOpinion`）都是 volatile Config 字段、运行时可切；
+    // 平台每次写回都会 emit 该事件，第二参是 revision 数字。本插件自己也用同一事件
+    // 广播 ask/askDone 载荷（第二参是对象），因此按参数形状区分，不两次触发。
+    ctx.on("settings/document-updated", (ns, revision) => {
+        if (ns === "workspace-only" && typeof revision === "number") syncSecondOpinionTool();
+    });
+    ctx.effect(() => () => {
+        const dispose = disposeSecondOpinionTool;
+        disposeSecondOpinionTool = void 0;
+        if (dispose === void 0) return;
+        try {
+            dispose();
+        } catch {
+            // 已随 fiber 释放。
+        }
+    }, "workspace-only: second-opinion tool lifetime");
 
     // 语法层预热（T35）：tree-sitter wasm 异步加载，就绪前扫描自动走词法
     // 回落；失败永久回落（保守方向），这里只负责尽早热身。
@@ -791,7 +868,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         const gateStartedAt = Date.now();
         const args = exec.arguments ?? {};
         const session = exec.agent?.session;
-        const root = session?.header?.cwd;
+        const root = workspaceRootOf(ctx, session);
         if (root === void 0) return next();
         // 任务 T8：精确 8 工具表之外的工具仅当 `scanAllTools` 启用时才做保守扫描
         // （且未被显式忽略）。
@@ -800,7 +877,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         // 任务 T5：deny 规则压过一切 —— 升权跳过、会话旁路、主开关、白名单、
         // 平台临时目录豁免。不弹任何提问。
         const denied = entries.map((entry) => denyMatch(entry.path, denyList())).find((rule) => rule !== void 0);
-        if (denied !== void 0) return {kind: "deny", reason: `[workspace-only] denied by deny rule: \`${denied}\``, info: {code: "workspace-only/deny-rule"}};
+        if (denied !== void 0) return {kind: "deny", reason: `[workspace-only] denied by deny rule: \`${denied}\``, info: {name: exec.name, code: "workspace-only/deny-rule"}};
         // 任务 T1：仅当官方升级弹窗有保证时才跳过。重复请求（`sandbox_permissions`
         // 与当前模式相等）在上游是零弹窗放行，因此这里绝不能跳过。
         if (isGuaranteedEscalationPrompt(ctx, session, args)) return next();
@@ -848,7 +925,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         }
         if (outside.length === 0 && sensitive.length === 0) return next();
         const reason = [...outside.slice(0, 1), ...sensitive.slice(0, 1)].map((entry) => entry.reason).join("；");
-        if (exec.agent === void 0) return {kind: "deny", reason: `[workspace-only] ${reason}`, info: {code: "workspace-only/no-agent"}};
+        if (exec.agent === void 0) return {kind: "deny", reason: `[workspace-only] ${reason}`, info: {name: exec.name, code: "workspace-only/no-agent"}};
         // T48：一次性放行令牌（超时拒绝后经模型复核通过）。
         //
         // 语义严格等于"用户在卡片上点了仅此一次"：只放行**这一次**同一调用
@@ -1150,7 +1227,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                 // 登记失败只影响"能否二次审批"，绝不影响门禁本身的拒绝方向。
                 console.warn("[workspace-only] second-opinion registration failed (gate unaffected)", error);
             }
-            return {kind: "deny", reason: `[workspace-only] ${entryReason} — ${denyText}`, info: {code: `workspace-only/${cause}`}};
+            return {kind: "deny", reason: `[workspace-only] ${entryReason} — ${denyText}`, info: {name: exec.name, code: `workspace-only/${cause}`}};
         }
         return next();
     });
@@ -1197,7 +1274,8 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                 // T20：血缘根（主会话）id——客户端白名单视图按它过滤会话级条目，
                 // 子代理会话与主会话共享同一批条目。
                 rootId: rootSessionIdOf(session, resolveParent),
-                cwd: session.header?.cwd ?? "",
+                // 当前工作区根（`workspace-root/change` 之后的实际目录），与门禁边界同口径。
+                cwd: workspaceRootOf(ctx, session) ?? "",
                 scope: sessionScope(session, resolveParent)
             }));
             return {

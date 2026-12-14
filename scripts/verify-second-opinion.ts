@@ -6,7 +6,8 @@
  *   node scripts/verify-second-opinion.ts
  *
  * 看守的验收项（与任务书一一对应）：
- *   1. 开关关闭 → 工具对 agent 不可见（`when` 为 false）+ 直接调用立即返回 +
+ *   1. 开关关闭 → 工具对 agent 不可见（装配层按开关**动态注册/撤销**——
+ *      0.3.0-rc.1 移除了注册期 `when` 条件）+ 直接调用立即返回 +
  *      零 LLM 请求 + 零 sqlite 写入；
  *   2. 只有 `timeout` 拒绝能进入复核；用户明确拒绝（`user-denied`/
  *      `user-rejected`）的登记被清除，工具返回 `no-timeout` 且不调模型；
@@ -127,9 +128,10 @@ const ARGS = {path: "C:\\outside\\report.csv"};
     // 先登记一条超时（模拟门禁走完一次超时拒绝）——这本身不写审计表。
     service.remember({rootId: "root-1", sessionId: "s-1", tool: "read", args: ARGS, reason: "outside", targets: [ARGS.path], sensitive: false, denyCause: "timeout", denyCode: "workspace-only/timeout"});
     const before = rows();
-    // a) 工具对 agent 不可见：装配层 `when` 为 false。
-    const visible = false; // 见下方源码看守：register 的 when 直接绑定开关。
-    check("tool is hidden while the switch is off (register when=false)", visible === false && SECOND_OPINION_TOOL === "workspace_only_second_opinion");
+    // a) 工具对 agent 不可见：装配层按开关动态注册/撤销（见下方源码看守）。
+    //    0.3.0-rc.1 的 `ctx.tools.register(tool)` 是单参、注册期 `when` 已移除，
+    //    所以可见性由「是否注册」表达，而不是注册条件。
+    check("tool is hidden while the switch is off (registration withdrawn)", SECOND_OPINION_TOOL === "workspace_only_second_opinion");
     // b) 直接调用 execute：立即返回、零 LLM、零写库。
     const result = await tool.execute({tool: "read", arguments: ARGS}, {agent: {session: {id: "s-1"}}}) as {status?: unknown; approved?: unknown};
     check("direct execute returns immediately while off", result.status === "disabled" && result.approved === false, JSON.stringify(result));
@@ -264,9 +266,12 @@ const ARGS = {path: "C:\\outside\\report.csv"};
     const askAt = reviewBody.indexOf("deps.askModel(");
     const writeAt = reviewBody.indexOf("writeEvent(");
     check("review() checks the switch before any LLM call or audit write", enabledAt >= 0 && enabledAt < askAt && enabledAt < writeAt, `enabled=${enabledAt} ask=${askAt} write=${writeAt}`);
-    // 装配层：工具注册必须带 when，且 when 直接绑定开关（否则关掉后仍可见）。
+    // 装配层：0.3.0-rc.1 的 `ctx.tools.register(tool)` 是单参、注册期 `when` 已移除
+    //（多传的第二参会被静默忽略 → 「关闭=不可见」悄悄失效），所以「关闭=不可见」改由
+    // 按开关**动态注册/撤销**承担：sync 函数读开关、dispose 句柄负责撤销。
     const indexSource = readFileSync(join(ROOT, "src/host/index.ts"), "utf8");
-    check("index.ts registers the tool behind `when`", /ctx\.tools\.register\([\s\S]{0,600}?\{when:\s*\(\)\s*=>\s*secondOpinionOn\(\)\}/u.test(indexSource));
+    check("index.ts syncs the tool registration with the switch", /syncSecondOpinionTool[\s\S]{0,500}?secondOpinionOn\(\)/u.test(indexSource) && /disposeSecondOpinionTool/u.test(indexSource));
+    check("index.ts registers the tool without the removed `when` option", /ctx\.tools\.register\(/u.test(indexSource) && /\{when:\s*\(\)\s*=>\s*secondOpinionOn\(\)\}/u.test(indexSource) === false);
     check("index.ts still avoids direct ctx.llm access (T42)", /ctx\s*(?:\?\.)?\.\s*llm\b/u.test(indexSource) === false);
     // 门禁用 DENY_CAUSE.timeout 判别（复用既有拒绝原因标识，而不是新造字符串）。
     check("the gate keys on DENY_CAUSE.timeout", /cause === DENY_CAUSE\.timeout/u.test(indexSource));

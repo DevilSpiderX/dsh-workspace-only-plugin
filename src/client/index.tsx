@@ -32,7 +32,8 @@ interface PendingInteractionLike {
     key: string;
     kind: string;
     source: string;
-    sessionId: string | undefined;
+    /** 0.3.0-rc.1 的 `SessionPendingInteractionBase.sessionId` 是必需的 `SessionId`。 */
+    sessionId: string;
     requestId?: string | undefined;
     toolName?: string | undefined;
     reason?: string | undefined;
@@ -71,6 +72,12 @@ export interface ClientContext {
     remote: RemoteWithSettings & {
         $on(event: string, listener: (ns: string, extra: DocumentUpdatedExtra | undefined) => void): () => void;
     };
+    /**
+     * cordis 的「无 inject 要求」服务读取（`reflect.ts`）：服务缺失返回 `undefined`。
+     * 用于**可选**命名空间（`remote.models` 只在 0.3+ 存在）——直接读 `remote` 的
+     * `models` 属性会抛 `cannot get property "models" without inject`。
+     */
+    get?(name: string): unknown;
     uiSession: {
         registerPendingInteraction(precedence: (interaction: {readonly source?: unknown} | undefined) => number): (interaction: PendingInteractionLike, onRemove: () => unknown) => () => void;
     };
@@ -101,11 +108,25 @@ function apply(ctx: ClientContext): void {
     const controller = new WorkspaceOnlySettingsController(ctx.remote, ctx.connection);
     const load = () => controller.load();
     const select = (enabled: boolean) => controller.select(enabled);
-    // 任务 T39：模型目录取自 `remote.session.modelCatalog()`（与输入框模型下拉同一来源）。
-    // 稳定引用：进设置卡 useEffect 依赖，内联箭头会每次渲染触发重拉。
+    // 任务 T39：模型目录取自平台的模型命名空间（与输入框模型下拉同一来源）。
+    // 0.3.0-rc.1 起目录端点从 `remote.session.modelCatalog()` 迁到
+    // `models` 命名空间的 `catalog()`（`models-remote` 升级条目）。
+    //
+    // **必须经 `ctx.get()` 取，绝不可直接读 `remote` 的 `models` 属性**：cordis 的
+    // ctx 对**未在 `inject` 里声明**的属性访问会直接抛
+    // `cannot get property "..." without inject`（`reflect.ts` 的 proxy get），
+    // 而这个异常恰好被设置卡的 `try/catch` 吃掉，症状是
+    // 「模型列表加载失败，暂时只能跟随当前模型」。
+    // 又不能在 `inject` 里加 `"remote.models"`——旧宿主（0.2.x）没有该服务，
+    // 声明后整个客户端插件会因缺依赖不激活。`ctx.get()` 是无 inject 要求的读取，
+    // 缺失返回 undefined，因此新旧宿主都能安全走「谁在就用谁」。
     const modelCatalog = (): Promise<unknown> => {
-        const session = (ctx.remote as {session?: {modelCatalog?: () => Promise<unknown>}} | undefined)?.session;
-        return session?.modelCatalog?.() ?? Promise.resolve(void 0);
+        const models = ctx.get?.("remote.models") as {catalog?: () => Promise<unknown>} | undefined;
+        if (typeof models?.catalog === "function") return models.catalog();
+        // 旧宿主（0.2.x）的目录端点同样经 ctx.get（不依赖 inject 声明）。
+        const session = ctx.get?.("remote.session") as {modelCatalog?: () => Promise<unknown>} | undefined;
+        if (typeof session?.modelCatalog === "function") return session.modelCatalog();
+        return Promise.resolve(void 0);
     };
     const injected = () => ({
         hooks: {workspaceOnly: controller.store},
@@ -229,6 +250,12 @@ function apply(ctx: ClientContext): void {
         if (ask === null || ask === void 0 || typeof ask.requestId !== "string") return;
         const requestId: string = ask.requestId;
         if (seats.has(requestId)) return;
+        // 0.3.0-rc.1 的 `SessionPendingInteractionBase.sessionId` 是必需的
+        // `SessionId`，而平台的 pending 投影按会话组织（`publishPendingInteractions`
+        // 以 sessionId 为键）。没有会话标识的卡片永远渲染不出来——不落座，
+        // 让 Host 的 presence 超时把这次 ask 交给回退链（通用问答 → 官方弹窗）。
+        const sessionId = typeof ask.sessionId === "string" && ask.sessionId !== "" ? ask.sessionId : void 0;
+        if (sessionId === void 0) return;
         // 形状对齐平台的 PendingApproval 契约：composer 的 pending-interaction
         // 投影是按 session 的，渲染按 `kind`/`key`/`sessionId`/`result` 匹配。
         // `kind: "approval"` 借用了侧边栏的可见 pending 白名单
@@ -236,9 +263,10 @@ function apply(ctx: ClientContext): void {
         // 所以 ask 待决期间会话行会亮起警告点。对官方面板是安全的：
         // composer 链的选举用 `instanceof PendingApproval`/`PendingQuestion`
         // 匹配它们，从不看 `kind`，所以这个借来的值不会把我们的卡片误交给
-        // 官方组件（已在 DSH 0.2.1-rc.2 验证；若未来版本改按 `kind` 字符串
-        // 选举就会冲突，必须回头复查）。`source` 是反向保护：我们的选择器
-        // 绝不能认领官方的 PendingApproval，它的 `kind` 同样是 "approval"。
+        // 官方组件（0.3.0-rc.1 复核：选举仍按 `instanceof`；若未来版本改按
+        // `kind` 字符串选举就会冲突，必须回头复查）。`source` 是反向保护：
+        // 我们的选择器绝不能认领官方的 PendingApproval，它的 `kind` 同样是
+        // "approval"。
         const completion = Promise.withResolvers<unknown>();
         let settled = false;
         let remove = (): void => {
@@ -284,7 +312,7 @@ function apply(ctx: ClientContext): void {
             // 卡片的 presence 握手会把这个 id 报回 Host；没有它 announce()
             // 无法匹配这个 ask，Host 会退回到通用问答（双弹窗）。
             requestId,
-            sessionId: typeof ask.sessionId === "string" ? ask.sessionId : void 0,
+            sessionId,
             toolName: String(ask.toolName ?? "tool"),
             reason: String(ask.reason ?? ""),
             dir: String(ask.dir ?? ""),
@@ -333,7 +361,7 @@ function apply(ctx: ClientContext): void {
         // composer 里，且平台的行黄点早已随卡片投影亮起。
         const notice: PendingAskView = {
             requestId,
-            sessionId: typeof ask.sessionId === "string" ? ask.sessionId : void 0,
+            sessionId,
             parentSessionId: typeof ask.parentSessionId === "string" && ask.parentSessionId !== "" ? ask.parentSessionId : null,
             toolName: String(ask.toolName ?? "tool"),
             dir: String(ask.dir ?? "")
@@ -385,9 +413,11 @@ function apply(ctx: ClientContext): void {
             }
         })
     }, WorkspaceOnlyAskCard));
-    // T13：会话标题栏徽章，紧挨子代理目录下拉。`conversation.session.header.actions`
-    // 是标题旁承载 `SubagentCatalogAction`（id 'subagent-catalog'，order 10）
-    // 的列表槽位——即「N 个子智能体」下拉——所以 order 11 让徽章紧跟其后。
+    // T13：会话标题栏徽章。`conversation.session.header.actions` 是标题旁的
+    // 动作列表槽位（官方 `AgentPresetLabel` order -10、`AgentTerminalOpener`
+    // 默认 0 都在这里）。0.2.2-rc.3 起「N 个子智能体」下拉迁进会话面板
+    //（`conversation.session.panel.section`），本徽章不再「紧跟子代理下拉」，
+    // 但标题旁仍是「这个会话有子代理在等确认」的最佳落点，故保留 order 11。
     // 平台把打开的 Session 作为 `sessionId` 连同 `useSessions` hook 传下来。
     // 点击徽章用 `uiWorkspace.openSession` 打开第一个隐藏的 ask：跳子代理
     // 必须传 `SubagentAddress`——裸 SessionId 会被当普通会话打开、历史加载
@@ -395,7 +425,6 @@ function apply(ctx: ClientContext): void {
     ctx.slots.inject("conversation.session.header.actions", () => ctx.slots.register({
         name: "conversation.session.header.actions",
         id: "workspace-only-pending",
-        // 紧跟在子代理目录下拉（order 10）之后。
         order: 11,
         locale: "settings.workspaceOnly",
         inject: (sessionId) => ({
@@ -419,6 +448,12 @@ function apply(ctx: ClientContext): void {
         const refresh = (): void => {
             controller.load();
         };
+        // 借用 `settings/document-updated`（转发白名单上的 emit 事件）当
+        // host→client 的 ask 通道：平台契约里第二参是 `revision: number`
+        //（`dsh-settings` 的类型声明），本插件用它携带 `{ask}`/`{askDone}`。
+        // 转发层只做 lossless-JSON 断言、参数原样展开，所以运行时可通；
+        // 0.3.0-rc.1 仍未校验该事件的载荷类型。`extra` 必须按 unknown 读、
+        // 只在判形后使用——平台自己的 revision 数字也会走同一条监听器。
         const disposers = [ctx.remote.$on("settings/document-updated", (ns, extra) => {
             if (extra?.ask != null) {
                 raisePanel(extra.ask);

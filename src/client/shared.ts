@@ -59,6 +59,8 @@ export interface PendingAskView {
 export interface SessionSummaryLike {
     readonly parentId?: string | null | undefined;
     readonly title?: string | undefined;
+    /** 0.3.0-rc.1 起列表行必有显示标题（`title` 只是可选标题）。 */
+    readonly displayTitle?: string | undefined;
 }
 
 /** 跳子代理的地址形状（`SubagentAddress`：裸 SessionId 会报 `subagent/not-found`）。 */
