@@ -4,6 +4,7 @@
  */
 import {describe, it} from "node:test";
 import assert from "node:assert/strict";
+import {initSyntaxParsers} from "../src/host/shell-syntax.ts";
 import {
     denyMatch,
     directoryOf,
@@ -19,6 +20,8 @@ import {
     toWindowsSpelling,
     toolAccessKind
 } from "../src/host/scanner.ts";
+
+await initSyntaxParsers();
 
 const winRoot = "C:\\work\\project";
 const posixRoot = "/home/me/project";
@@ -47,6 +50,40 @@ describe("shellEntries（命令开关与正则碎片，T46）", () => {
         assert.deepEqual(shellEntries("Get-ChildItem | ? { $_.Name -like '\\d' }", winRoot, "pwsh"), []);
         const unc = shellEntries("type '\\\\server\\share\\x'", winRoot, "pwsh");
         assert.equal(unc.some((entry) => entry.outside === true), true);
+    });
+});
+
+describe("shellEntries（T53：命令语义/参数位，文本不再当路径）", () => {
+    it("PowerShell 运算符、字符串方法、展示消息和 git 消息不产生路径", () => {
+        assert.deepEqual(shellEntries("Join-Path $tmp ($name -replace '/','_')", winRoot, "pwsh"), []);
+        assert.deepEqual(shellEntries("Get-ChildItem | ForEach-Object { ($_ -split '/')[0..2] -join '/' }", winRoot, "pwsh"), []);
+        assert.deepEqual(shellEntries("Where-Object { $_.FullName -notmatch '\\\\src\\\\test\\\\' }", winRoot, "pwsh"), []);
+        assert.deepEqual(shellEntries("Select-String -Pattern \"/dossiers|ElectronicDossier|dossier\"", winRoot, "pwsh"), []);
+        assert.deepEqual(shellEntries("Write-Output \"--- POST /list（6.4a）---\"", winRoot, "pwsh"), []);
+        assert.deepEqual(shellEntries("git commit -m \"review: GET→POST /counts；fire裁决不改\"", winRoot, "pwsh"), []);
+    });
+
+    it("解释器代码里的 PDF 操作符/测试字符串不算路径，真实 PDF 路径仍算", () => {
+        assert.deepEqual(shellEntries("python -c \"print(b'/Image', b'/XObject', b'/Filter')\"", winRoot, "pwsh"), []);
+        assert.deepEqual(shellEntries("node -e \"const cases=['C:\\\\\\\\Users\\\\\\\\x']; console.log(cases)\"", winRoot, "pwsh"), []);
+        const real = shellEntries("python -c \"p=r'C:\\Users\\me\\a.pdf'; open(p,'rb').read()\"", winRoot, "pwsh");
+        assert.equal(real.some((entry) => entry.outside && entry.path.endsWith("a.pdf")), true);
+    });
+
+    it("docker/adb 容器与设备路径不按宿主路径判定，宿主 bind/push 仍拦", () => {
+        assert.equal(shellEntries("docker run --rm -v \"C:\\work\\project\\build:/w\" alpine:3.20 sh /w/check.sh", winRoot, "pwsh").some((entry) => entry.outside), false);
+        const bind = shellEntries("docker run --rm -v \"C:\\outside:/w\" alpine:3.20 sh /w/check.sh", winRoot, "pwsh");
+        assert.equal(bind.some((entry) => entry.outside && entry.path.includes("C:\\outside")), true);
+        assert.deepEqual(shellEntries("$adb='.\\tools\\adb.exe'; & $adb pull \"/data/app/x/base.apk\" \"$base\\x.apk\"", winRoot, "pwsh"), []);
+        const push = shellEntries("adb push \"C:\\outside\\app.apk\" /data/local/tmp/app.apk", winRoot, "pwsh");
+        assert.equal(push.some((entry) => entry.outside && entry.path.includes("C:\\outside")), true);
+    });
+
+    it("cd 与简单变量展开后按实际位置判定", () => {
+        assert.equal(shellEntries("cd business-platform-service/business-platform-fire; ..\\..\\mvnw.cmd -o test", winRoot, "pwsh").some((entry) => entry.outside), false);
+        assert.deepEqual(shellEntries("$base=\"src/main\"; git ls-tree HEAD -- $base/interfaces/rest/contract", winRoot, "pwsh"), []);
+        const external = shellEntries("$L='C:\\outside\\law'; Get-Content \"$L\\..\\..\\secret.txt\"", winRoot, "pwsh");
+        assert.equal(external.some((entry) => entry.outside), true);
     });
 });
 

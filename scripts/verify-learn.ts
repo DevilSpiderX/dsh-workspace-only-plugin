@@ -15,6 +15,7 @@ import {createLearnService, decidesExemption, shapeSignature, verdictClass} from
 import type {LearnHitInput} from "../src/host/learn.ts";
 import {createLlmTidyService} from "../src/host/llm-tidy.ts";
 import {UUIDV7_PATTERN} from "../src/host/uuid.ts";
+import {SCANNER_RULESET} from "../src/host/scanner.ts";
 
 let pass = 0;
 let total = 0;
@@ -170,7 +171,29 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migrator.connect();
     const status = await migrator.status();
     await migrator.disconnect();
-    check("migration history recorded in _migrations", status.length === 6 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion", JSON.stringify(status));
+    check("migration history recorded in _migrations", status.length === 7 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion" && status[6].executed === true && status[6].name === "0007_reset_derived_learning", JSON.stringify(status));
+}
+
+// --- T53：0007 清空旧规则集派生学习，但审计事件保留 ---
+{
+    const dbPath = join(dir, "learn-reset-derived.sqlite3");
+    const service = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
+    await service.ready;
+    service.db.writeFeature({shape: "pwsh|where-object|pattern-arg|regex-escape|none", allowCount: 3, denyCount: 0, timeoutCount: 0, exempt: true, updatedAt: Date.now()});
+    service.db.writePolicy({id: "p1", featureKey: "pwsh|where-object|/", layer: 1, tool: "pwsh", commandName: "where-object", dir: "/", sampleCount: 5, allowCount: 5, denyCount: 0, active: true, source: "stat", updatedAt: Date.now()});
+    service.db.writeGroupRule({id: "g1", matcher: {tool: "pwsh", command: "where-object", dir: "/"}, sampleCount: 5, allowCount: 5, denyCount: 0, active: true, updatedAt: Date.now()});
+    service.db.recordApproval({at: Date.now(), tool: "pwsh", command: "Where-Object { $_ -notmatch '/' }", commandName: "where-object", dir: "/", reason: "outside", targets: "[]", sensitive: false, verdict: "once", channel: "panel", ms: 1, sessionId: "s1"});
+    service.close();
+    const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
+    await migrator.connect();
+    await migrator.down({step: 1});
+    await migrator.up();
+    await migrator.disconnect();
+    const reopened = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
+    await reopened.ready;
+    check("0007 clears derived learning (T53)", reopened.db.features().length === 0 && reopened.db.policies().length === 0 && reopened.db.groupRules().length === 0, JSON.stringify({f: reopened.db.features().length, p: reopened.db.policies().length, g: reopened.db.groupRules().length}));
+    check("0007 keeps approval audit (T53)", reopened.db.searchApprovals("Where-Object", 10).length === 1);
+    reopened.close();
 }
 
 // --- T47：0005 迁移**可回滚**（down 真的把 12 列删掉，up 又能加回来） ---
@@ -192,8 +215,8 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("0005 adds all 12 diagnostic columns (T47)", DIAG.every((name) => after.includes(name)), JSON.stringify(after));
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    // 先回滚最新一条（T48 的 0006：二次审批审计表），再回滚 0005 的诊断列。
-    const rolledT48 = await migrator.down({step: 1});
+    // 先回滚 0007（no-op）与 T48 的 0006（二次审批审计表），再回滚 0005 的诊断列。
+    const rolledT48 = await migrator.down({step: 2});
     await migrator.disconnect();
     const tableCount = (): number => {
         const db = new DatabaseSync(dbPath, {readOnly: true});
@@ -204,7 +227,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
             db.close();
         }
     };
-    check("0006 down drops the second-opinion audit table (T48)", rolledT48 === 1 && tableCount() === 0, String(tableCount()));
+    check("0007/0006 down drops the second-opinion audit table (T48/T53)", rolledT48 === 2 && tableCount() === 0, `${rolledT48}/${tableCount()}`);
     const migrator5 = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator5.connect();
     const rolled = await migrator5.down({step: 1});
@@ -348,7 +371,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     const dbPath = join(dir, "learn-t43.sqlite3");
     const learn = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
     await learn.ready;
-    learn.db.recordApproval({at: Date.now(), tool: "bash", command: "cat /etc/hosts", commandName: "cat", dir: "/etc", reason: "outside", targets: "/etc/hosts", sensitive: false, verdict: "once", channel: "card", ms: 100, sessionId: "s1"});
+    learn.db.recordApproval({at: Date.now(), tool: "bash", command: "cat /etc/hosts", commandName: "cat", dir: "/etc", reason: "outside", targets: "/etc/hosts", sensitive: false, verdict: "once", channel: "card", ms: 100, sessionId: "s1", envSnapshot: JSON.stringify({ruleset: SCANNER_RULESET})});
     // T45：组计数来自 K1 精确样本；零样组会被丢弃，所以这里必须先有真实表态。
     for (let i = 0; i < 3; i += 1) learn.recordPolicy({tool: "bash", commandName: "cat", dir: "/etc"}, "once");
     let asked = 0;
@@ -392,10 +415,17 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     const at = Date.now();
     const approval = (commandName: string, dir: string, verdict: string) => learn.db.recordApproval({
         at, tool: "pwsh", command: "Get-ChildItem -Path x", commandName, dir,
-        reason: "outside", targets: "[]", sensitive: false, verdict, channel: "panel", ms: 10, sessionId: "s1"
+        reason: "outside", targets: "[]", sensitive: false, verdict, channel: "panel", ms: 10, sessionId: "s1",
+        envSnapshot: JSON.stringify({ruleset: SCANNER_RULESET})
     });
     approval("get-childitem", "D:\\proj", "once");
     approval("docker", "D:\\proj", "once");
+    // 旧规则集事件不进入整理样本（目录是旧扫描器算的，可能把模式串当目录）。
+    learn.db.recordApproval({
+        at, tool: "pwsh", command: "Get-ChildItem -Path x", commandName: "old-rule", dir: "D:\\old-rule",
+        reason: "outside", targets: "[]", sensitive: false, verdict: "once", channel: "panel", ms: 10, sessionId: "s1",
+        envSnapshot: JSON.stringify({ruleset: "t47"})
+    });
     // 扫描器误报的模式串被当 dir 的历史事件：不得进 prompt。
     approval("select-string", "\\target\\", "once");
     learn.recordPolicy({tool: "pwsh", commandName: "get-childitem", dir: "D:\\proj"}, "once");
@@ -429,6 +459,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("tidy applies only valid groups", summary.status === "ok" && summary.appliedCount === 1 && rules.length === 1, JSON.stringify({summary, rules}));
     check("zero-sample / wildcard groups never reach the db", rules.every((rule) => rule.sampleCount > 0 && rule.matcher.dir === "D:\\proj" && rule.matcher.tool === "pwsh"), JSON.stringify(rules));
     check("scanner false-positive pattern never reaches the prompt", !promptUser.includes("\\target\\"), promptUser);
+    check("old ruleset approval never reaches the prompt", !promptUser.includes("old-rule"), promptUser);
     check("audit reports the dropped counts", summary.detail.includes("dropped"), summary.detail);
 
     // 僵尸组清理：上一轮留下、本轮未再产出的组必须被删掉。
@@ -443,7 +474,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     const dbPath = join(dir, "learn-t45-tick.sqlite3");
     const learn = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
     await learn.ready;
-    learn.db.recordApproval({at: Date.now(), tool: "pwsh", command: "Get-ChildItem", commandName: "get-childitem", dir: "D:\\proj", reason: "outside", targets: "[]", sensitive: false, verdict: "once", channel: "panel", ms: 10, sessionId: "s1"});
+    learn.db.recordApproval({at: Date.now(), tool: "pwsh", command: "Get-ChildItem", commandName: "get-childitem", dir: "D:\\proj", reason: "outside", targets: "[]", sensitive: false, verdict: "once", channel: "panel", ms: 10, sessionId: "s1", envSnapshot: JSON.stringify({ruleset: SCANNER_RULESET})});
     learn.db.recordTidyRun({createdAt: Date.now(), model: "p::m", promptDigest: "d", outputJson: "{}", status: "ok", appliedCount: 1});
     let asked = 0;
     const tidy = createLlmTidyService({

@@ -26,8 +26,10 @@ import {
     toolAccessKind
 } from "../src/host/scanner.ts";
 import type {SensitiveConfig} from "../src/host/scanner.ts";
-import {classifyShape, isRegexShapedText, parseShellWords} from "../src/host/shell-syntax.ts";
+import {classifyShape, initSyntaxParsers, isRegexShapedText, parseShellWords} from "../src/host/shell-syntax.ts";
 import type {ShellDialect} from "../src/host/shell-syntax.ts";
+
+await initSyntaxParsers();
 
 const posixRoot = "/Volumes/CBR DATA/项目/dsh-workspace-only-plugin";
 const winRoot = "C:\\work\\project";
@@ -98,8 +100,8 @@ const cases: [string, string, string, ShellDialect?][] = [
     ["type ~", "FLAG", winRoot],
     ["echo $HOME", "FLAG", winRoot],
     // --- T15：正则/注释斜杠串是模式文本，不是路径 ---
-    ["Write-Output \"--- src/host/scanner.js head 45 ---\"; (Get-Content src/host/scanner.js -TotalCount 45) -join \"`n\"; Write-Output \"\"; Write-Output \"--- comment counts ---\"; Write-Output \"src comment lines: $((Select-String -Path src/host/scanner.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"; Write-Output \"lib comment lines: $((Select-String -Path lib/scanner.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"; Write-Output \"--- lib/index.js comment lines: $((Select-String -Path lib/index.js -Pattern '^\\s*(//|/\\*|\\*)').Count) vs src: $((Select-String -Path src/host/index.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"", "OK", winRoot],
-    ["Write-Output \"src comment lines: $((Select-String -Path src/host/scanner.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"", "OK", winRoot],
+    ["Write-Output \"--- src/host/scanner.js head 45 ---\"; (Get-Content src/host/scanner.js -TotalCount 45) -join \"`n\"; Write-Output \"\"; Write-Output \"--- comment counts ---\"; Write-Output \"src comment lines: $((Select-String -Path src/host/scanner.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"; Write-Output \"lib comment lines: $((Select-String -Path lib/scanner.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"; Write-Output \"--- lib/index.js comment lines: $((Select-String -Path lib/index.js -Pattern '^\\s*(//|/\\*|\\*)').Count) vs src: $((Select-String -Path src/host/index.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"", "OK", winRoot, "pwsh"],
+    ["Write-Output \"src comment lines: $((Select-String -Path src/host/scanner.js -Pattern '^\\s*(//|/\\*|\\*)').Count)\"", "OK", winRoot, "pwsh"],
     ["awk '// {print $1}'", "OK", winRoot],
     ["grep // src", "OK", winRoot],
     ["echo '/* comment */'", "OK", winRoot],
@@ -123,7 +125,9 @@ const cases: [string, string, string, ShellDialect?][] = [
     // --- 语法层回归组：绝不放宽硬路径/逃逸/真实目录/内嵌真实路径 ---
     ["cat /foo/", "FLAG", winRoot],
     ["cat /usr/bin/", "FLAG", winRoot],
-    ["awk '/etc/passwd'", "FLAG", winRoot],
+    // T53：模式参数位本身不是文件路径（`/etc/passwd` 作为 awk 模式不再 FLAG）；
+    // 同一条命令里真正的文件参数仍由 `/etc/y` 用例看守。
+    ["awk '/etc/passwd'", "OK", winRoot],
     ["bash -c \"cat /etc/x\"", "FLAG", winRoot],
     ["node -e \"cat('/etc/x')\"", "FLAG", winRoot],
     ["awk '/x/ /etc/y'", "FLAG", winRoot],
@@ -158,7 +162,23 @@ const cases: [string, string, string, ShellDialect?][] = [
     // 多段写法（MSYS 盘符写法）不是开关形态。
     ["cmd /c/Users/Devil", "FLAG", winRoot, "pwsh"],
     ["type \\\\server\\share\\x", "FLAG", winRoot],
-    ["Compare-Object a b", "OK", winRoot, "pwsh"]
+    ["Compare-Object a b", "OK", winRoot, "pwsh"],
+    // --- T53：命令语义/参数位与内嵌代码（生产误判回归组）---
+    ["Join-Path $tmp ($name -replace '/','_')", "OK", winRoot, "pwsh"],
+    ["Get-ChildItem | ForEach-Object { ($_ -split '/')[0..2] -join '/' }", "OK", winRoot, "pwsh"],
+    ["Where-Object { $_.FullName -notmatch '\\\\src\\\\test\\\\' }", "OK", winRoot, "pwsh"],
+    ["Select-String -Pattern \"/dossiers|ElectronicDossier|dossier\"", "OK", winRoot, "pwsh"],
+    ["Write-Output \"--- POST /list（6.4a）---\"", "OK", winRoot, "pwsh"],
+    ["git commit -m \"review: GET→POST /counts；fire裁决不改\"", "OK", winRoot, "pwsh"],
+    ["node -e \"const cases=['C:\\\\\\\\Users\\\\\\\\x']; console.log(cases)\"", "OK", winRoot, "pwsh"],
+    ["python -c \"print(b'/Image')\"", "OK", winRoot, "pwsh"],
+    ["docker run --rm -v \"C:\\work\\project\\build:/w\" alpine:3.20 sh -c \"ls /w/out/x\"", "OK", winRoot, "pwsh"],
+    ["docker run --rm -v \"C:\\outside:/w\" alpine:3.20 sh -c \"ls /w/out/x\"", "FLAG", winRoot, "pwsh"],
+    ["cd business-platform-service/business-platform-fire; ..\\..\\mvnw.cmd -o test", "OK", winRoot, "pwsh"],
+    ["$base=\"src/main\"; git ls-tree HEAD -- $base/interfaces/rest/contract", "OK", winRoot, "pwsh"],
+    ["Get-Content \"C:\\Users\\me\\secret.txt\"", "FLAG", winRoot, "pwsh"],
+    ["cd C:\\outside; ..\\secrets.txt", "FLAG", winRoot, "pwsh"],
+    ["$L='C:\\outside\\law'; Get-Content \"$L\\..\\..\\secret.txt\"", "FLAG", winRoot, "pwsh"]
 ];
 
 /**
@@ -583,8 +603,11 @@ for (const [name, expected] of [["read", "read"], ["read_image", "read"], ["glob
     // pattern-arg 而不是普通 arg。
     total += 1;
     const patternWords = parseShellWords("Where-Object { $_.FullName -notmatch '\\\\target\\\\' }", "pwsh");
-    const patternWord = patternWords.find((word) => word.value === "\\\\target\\\\");
-    const roleOk = patternWord !== void 0 && patternWord.role === "pattern-arg" && patternWord.shape === "regex-escape";
+    const patternWord = patternWords.find((word) => word.value.includes("target") || word.maskedValue?.includes("target"));
+    // AST 把 scriptblock 作为整词时不再拆出独立的 pattern-arg；由掩码保证 target 不再是路径候选。
+    const roleOk = patternWord === void 0
+        || (patternWord.role === "pattern-arg" && patternWord.shape === "regex-escape")
+        || (patternWord.role === "arg" && patternWord.maskedValue !== void 0 && !patternWord.maskedValue.includes("target"));
     if (roleOk) pass += 1;
     console.log(`${roleOk ? "PASS" : "FAIL"}  pwsh operator pattern-arg role => ${patternWord?.role}/${patternWord?.shape}`);
 
@@ -618,10 +641,13 @@ for (const [name, expected] of [["read", "read"], ["read_image", "read"], ["glob
         console.log(`${ok ? "PASS" : "FAIL"}  path rule ${rule === "" ? "(none: command switch)" : rule} => ${JSON.stringify(entries.map((entry) => [entry.path, entry.rule, entry.scanSource]))}`);
     }
     total += 1;
-    const searchRule = scanTargets({name: "grep", arguments: {pattern: "/etc/passwd", path: winRoot}}, winRoot)
-        .find((entry) => entry.rule === PATH_RULE.pattern);
-    if (searchRule !== void 0 && searchRule.scanSource === "search-pattern") pass += 1;
-    console.log(`${searchRule === void 0 ? "FAIL" : "PASS"}  search pattern rule => ${JSON.stringify(searchRule)}`);
+    // T53：pattern 是正则/文本，不是文件路径；只扫搜索 path 参数。
+    const searchPattern = scanTargets({name: "grep", arguments: {pattern: "/etc/passwd", path: winRoot}}, winRoot)
+        .find((entry) => entry.scanSource === "search-pattern");
+    const searchPath = scanTargets({name: "grep", arguments: {pattern: "x", path: "/etc/passwd"}}, "/home/me/project")
+        .find((entry) => entry.path === "/etc/passwd" && entry.outside === true);
+    if (searchPattern === void 0 && searchPath !== void 0) pass += 1;
+    console.log(`${searchPattern === void 0 && searchPath !== void 0 ? "PASS" : "FAIL"}  search pattern is not a path; search path still flags`);
     total += 1;
     const genericRule = genericTargets({name: "mcp__unknown__tool", arguments: {target: "C:\\Windows\\win.ini"}}, winRoot)[0];
     if (genericRule !== void 0 && genericRule.rule === PATH_RULE.absolute && genericRule.scanSource === "generic") pass += 1;

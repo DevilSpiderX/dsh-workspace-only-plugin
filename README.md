@@ -116,6 +116,8 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 
 **误判治理 + 自主学习**（T32/T33）：shell 命令文本先经语法分析层（`shell-syntax.ts`：引号/注释/重定向/模式参数位的角色标注）切词——正则字面量（`/^\//`、`/^\d+$/`）、注释碎片（`//`、`/*`）、grep/sed/awk 模式参数位按**语法事实**豁免，不再被误判为根目录路径；无法识别的结构一律回落保守词法判定（fail-closed）。硬路径特征（盘符、UNC、`//server/share`、`~/`、`..`）在任何形态下永不豁免。
 
+**T53（规则集 `t48`）**：扫描器按命令语义/参数位区分路径候选与文本——`-replace`/`-split`/`-match` 等运算符右值、字符串方法实参、`Write-Output` 与 `git commit -m` 消息、搜索/模式参数不再当路径（`pattern` 实参不再产生 `outside-pattern`，只扫搜索 `path`）；`docker run/create/exec` 镜像之后的容器路径、`adb shell/exec-out` 与 `adb pull/push` 的设备侧路径不按宿主路径判定，但 `-v`/`--mount` 宿主来源与 `adb push` 宿主文件照常扫描；`python -c`/`node -e` 只取文件 API/明确路径字面量，PDF 操作符 `/Image`、`/XObject` 与过度转义测试串不算路径。顶层字面量 `cd`/`Set-Location` 会更新相对路径基准，同一命令内的简单 PowerShell 字面量变量会展开（未知/动态/重赋值变量保持保守）。`\\src\\test\\` 等多段成对反斜杠归 `regex-escape`，真实 UNC 仍拦。
+
 学习层从**既有三键判决**自动归纳（不新增任何按钮/选项）：
 
 - 每次 ask 的命中按**形态签名**（五段 `工具|命令|角色|形态|引号`，判别维度全保留、绝不泛化到裸 token；命令段是路径词所属命令的归一名，空串=不可知）记账进 `<DSH_HOME>/dsh-workspace-only-plugin/learn.sqlite3`（`node:sqlite` + Drizzle ORM）；
@@ -162,6 +164,8 @@ schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down
 `0005_approval_diagnostics` 是**纯加列**迁移（12 个可空诊断列 + 2 个索引），down 把列全部 DROP 回去——老库升级后历史行读到的诊断列是空串（`row.X ?? ""`），据此可区分「T47 之前记的」与「T47 之后记的」。
 
 `0006_second_opinion` 是**纯建表**迁移（`second_opinion_events` + 3 个索引），down 直接 DROP 该表。它只存审计副本（提示词与模型返回），撤销不影响门禁语义——没有它时二次审批照常工作，只是失去事后定位能力。
+
+`0007_reset_derived_learning` 清空旧规则集归纳出的 `learned_exemptions` / `learned_policies` / `llm_group_rules`（审计表 `approval_events` / `hit_events` / `llm_tidy_runs` / `second_opinion_events` 保留，不改 verdict）；down 为 no-op，被清空的派生学习无法恢复。LLM 整理只使用当前 `ruleset` 的审批样本，且组规则 `dir` 拒绝文件系统根；L2 自动通过也拒绝根目录/非绝对/含模式字符的 `dir`（`isPlausiblePolicyDir`）。
 
 ## deny 原因与 agent 感知（T33）
 
@@ -297,7 +301,7 @@ pnpm test -- tests/second-opinion.test.ts
 
 ## 边界与残余面
 
-- 收编是**工具层词法门禁**，非内核隔离。home 形态（`~`/`$HOME`/`${HOME}`/`%USERPROFILE%`/`%HOMEPATH%`/`$env:USERPROFILE`/`$env:HOMEPATH`）已统一展开为真实路径判定（单引号内的字面量除外）；扫描器看不到的路径（完全动态计算、其他环境变量拼接）是文档化的残余面，与 auto-mode 插件同级哲学。
+- 收编是**工具层词法门禁**，非内核隔离。home 形态（`~`/`$HOME`/`${HOME}`/`%USERPROFILE%`/`%HOMEPATH%`/`$env:USERPROFILE`/`$env:HOMEPATH`）已统一展开为真实路径判定（单引号内的字面量除外）；扫描器看不到的路径（完全动态计算、其他环境变量拼接）是文档化的残余面，与 auto-mode 插件同级哲学。T53 起顶层字面量 `cd` 与同一命令内的简单字面量变量会参与解析；条件/scriptblock 内的 `cd`、动态变量、未知命令仍按保守回落。
 - MSYS 盘符归一（T41）的**作用边界**：只在「一侧是盘符/UNC 形态」的比较里生效，另外三处按 Windows 宿主判定——`/wo-allow` 输入解析、白名单目录推导（卡片显示与白名单 key 同拼写）、平台临时目录豁免、`realpathCheck` 的复核路径。**多字母一级段不是盘符**（`/etc`、`/usr` 保持 POSIX 语义，不映射成 `E:\` 之类）；两侧都不是 Windows 形态时完全不归一（POSIX 主机上 `/c/Code` 是根下的 `c` 目录）。残余面：`/mnt/c/...`（WSL 写法）不映射，MSYS 里 `cd /c/Code && ...` 之后的**相对**路径按 shell 的当前目录解析，词法层看不到该状态，与其余相对路径同属既有残余面。
 - 词法围栏**默认不解析符号链接**（残余面，T11）：工作区内符号链接指向区外时，路径仍是「工作区内」词法字符串 → 不拦截，底层 fs 操作会跟随链接越界——与 MiMo `AppFileSystem.contains` 同哲学（两边一致）。开启 `realpathCheck` 后，命中「工作区内」的路径经 `fs.realpath` 复核（对尚不存在的目标取最深存在祖先 canonicalize 后重拼余段，覆盖「写新文件、父目录是链接」场景；root 与目标双方都解析，macOS `/tmp`→`/private/tmp` 不误拒）：解析到区外改判越界照走三键，解析失败 fail-closed 按越界询问。残余面收窄但仍存：**白名单 / deny 规则仍按词法路径匹配**（链接路径与其真身不互通）。
 - 默认只精确扫描 8 个工具（`read`/`write`/`edit`/`read_image`/`glob`/`grep`/`bash`/`pwsh`，误报低）；MCP/插件注册的其他工具默认不设防。开启 `scanAllTools` 进入全量保守模式：任何工具的参数里出现路径形状值都会判定，配合 `scanIgnoreTools` 豁免误报工具；shell 命令内的**相对**敏感路径（如 `cat .env`）不在词法扫描范围内。
