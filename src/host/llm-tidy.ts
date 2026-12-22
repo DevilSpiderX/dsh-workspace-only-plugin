@@ -23,6 +23,17 @@ import {createHash} from "node:crypto";
 import {uuidv7} from "./uuid.ts";
 import type {GroupMatcher, LearnDb, LearnedPolicy, LlmGroupRule} from "./learn-db.ts";
 import {matchesGroupRule} from "./learn.ts";
+import {SCANNER_RULESET} from "./scanner.ts";
+
+/** 从审批事件的 env_snapshot 取记录时的规则集（缺失/损坏=空串）。 */
+function recordedRuleset(envSnapshot: string | undefined): string {
+    try {
+        const parsed = JSON.parse(envSnapshot ?? "") as {ruleset?: unknown};
+        return typeof parsed.ruleset === "string" ? parsed.ruleset : "";
+    } catch {
+        return "";
+    }
+}
 
 /** 模型引用（`agentDefaultModel.currentSelection()` 的最小形状）。 */
 export interface ModelRef {
@@ -166,6 +177,12 @@ export function parseTidyOutput(text: string): TidyParseResult | undefined {
             dropped += 1;
             continue;
         }
+        // 文件系统根（含根加通配）不是可自动放行的“目录类别”。
+        const root = dir.replace(/[*?]+$/, "").trim();
+        if (root === "/" || root === "\\" || /^[A-Za-z]:[\\/]*$/.test(root) || /^\\\\+$/.test(root)) {
+            dropped += 1;
+            continue;
+        }
         if (isPureWildcard(command)) {
             dropped += 1;
             continue;
@@ -225,6 +242,7 @@ export function commandNameOf(command: string): string {
 export function looksLikeDir(value: string): boolean {
     const trimmed = value.trim();
     if (trimmed === "" || trimmed.length > TIDY_MAX_PATTERN) return false;
+    if (trimmed === "/" || trimmed === "\\" || /^[A-Za-z]:[\\/]*$/.test(trimmed)) return false;
     // 模式串/命令片段特征：通配符、引号、竖线、管道、换行（`dir` 是单一路径）。
     if (/[*?"'|&<>\r\n\t]/.test(trimmed)) return false;
     // 盘符绝对路径：`C:\` / `C:/`
@@ -382,6 +400,12 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                     // `auto-approved`（学习产物）与 `llm-approved`（T48 模型二次审批放行）
                     // 都不是用户表态：剔除，防模型整理自己产出的样本（自我强化）。
                     if (event.verdict === "auto-approved" || event.verdict === "llm-approved") continue;
+                    // 旧规则集（含 T47 前无 ruleset 的行）的目录是旧扫描器算的，
+                    // 可能把正则/展示文本当目录；不再喂给模型。
+                    if (recordedRuleset(event.envSnapshot) !== SCANNER_RULESET) {
+                        droppedSamples += 1;
+                        continue;
+                    }
                     if (!looksLikeDir(event.dir)) {
                         droppedSamples += 1;
                         continue;

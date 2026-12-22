@@ -20,6 +20,13 @@ import {existsSync} from "node:fs";
 import {join} from "node:path";
 import {fileURLToPath} from "node:url";
 import {Language, Parser} from "web-tree-sitter";
+import {
+    PWSH_PATTERN_OPERATORS,
+    PWSH_STRING_METHODS,
+    isPwshMessageOption,
+    isPwshTextCommand,
+    normalizePwshOperator
+} from "./command-semantics.ts";
 
 /** 方言：DSH 的两个 shell 工具。 */
 export type ShellDialect = "bash" | "pwsh";
@@ -44,7 +51,11 @@ export type WordRole =
      * 里的命令生效**，形态还须是单段 `/X` / `/x:value`：`cat /etc`、`cd /c/Users`
      * 这类真实 POSIX/ MSYS 写法保持 `arg`，照常走门禁。
      */
-    | "command-switch";
+    | "command-switch"
+    /** 直接展示/消息文本（`Write-Output`、`git commit -m`）——不是路径。 */
+    | "text-arg"
+    /** 容器/Android 设备内路径（`docker ... sh /w/...`、`adb shell ...`）——不是本机路径。 */
+    | "remote-arg";
 
 /** 词自身的形态分类（豁免判据与学习签名的形态段）。 */
 export type WordShape =
@@ -75,6 +86,10 @@ export interface ShellWord {
     readonly shape?: WordShape | undefined;
     /** 所属命令段的归一命令名（空串=不可知；`command` 词是它自身）。 */
     readonly commandName?: string | undefined;
+    /** 掩掉确定非路径字面量后的 raw（保持长度，供 INTERIOR_PATH 使用）。 */
+    readonly maskedRaw?: string | undefined;
+    /** 掩掉确定非路径字面量后的 value。 */
+    readonly maskedValue?: string | undefined;
 }
 
 /**
@@ -84,6 +99,8 @@ export interface ShellWord {
  * 归 `regex-escape` 形态（见 {@link isBackslashEscapeSeq}）。
  */
 export function hasHardPathShape(value: string): boolean {
+    // 多段成对反斜杠（`\\src\\test\\`）是正则转义文本，不是 UNC 路径。
+    if (isBackslashEscapeSeq(value)) return false;
     return /^[A-Za-z]:[\\/]/.test(value)
         || /^\\\\[^\\/]+[\\/][^\\/]/.test(value)
         || /^\/\/[A-Za-z0-9.~_-]+[\\/]/.test(value)
@@ -102,7 +119,9 @@ export function hasHardPathShape(value: string): boolean {
 export function isBackslashEscapeSeq(value: string): boolean {
     if (value === "\\" || value === "\\\\") return true;
     if (/^\\[^\\][+*?]{0,2}$/.test(value)) return true;
-    if (/^\\\\[A-Za-z0-9_]+\\\\$/.test(value)) return true;
+    // 单段（`\\target\\`）与多段（`\\src\\test\\`）正则转义；真实 UNC 的
+    // 分隔符是单反斜杠，不会被这个成对写法命中。
+    if (/^(?:\\\\[A-Za-z0-9_.-]+)+\\\\$/.test(value)) return true;
     return false;
 }
 
@@ -115,6 +134,8 @@ export function isBackslashEscapeSeq(value: string): boolean {
  */
 export function isRegexShapedText(value: string): boolean {
     if (!value.startsWith("/") || hasHardPathShape(value)) return false;
+    // 明确的 regex 元字符（交替、字符类、量词、分组）优先。
+    if (/[|\[\]{}]/.test(value)) return true;
     for (const segment of value.split(/\s+/)) {
         if (!segment.startsWith("/")) continue;
         if (/[\^$\\{}\s]/.test(segment)) continue;
@@ -173,6 +194,181 @@ const PWSH_PATTERN_PARAMS: ReadonlySet<string> = new Set([
     "pattern", "match", "notmatch", "include", "exclude", "filter", "scriptblock", "searchstring"
 ]);
 
+/** 只含字符串字面量的简单表达式（直接文本参数才走 text-arg 豁免）。 */
+function isSimpleStringNode(node: TreeNode): boolean {
+    if (node.type === "string_literal") return true;
+    if (node.type.includes("command") || node.type.includes("script_block") || node.type.includes("variable")
+        || node.type.includes("member_access") || node.type.includes("invokation") || node.type.includes("invocation")) return false;
+    if (node.namedChildren.length === 0) return false;
+    return node.namedChildren.every((child) => isSimpleStringNode(child));
+}
+
+interface SourceSpan {
+    readonly start: number;
+    readonly end: number;
+}
+
+/**
+ * 收集“确定不是路径”的字符串字面量源码区间（T53）：
+ * 模式运算符右侧、字符串方法实参、展示/提交消息文本。嵌套命令不在这里
+ * 被吞掉——它们会按自己的参数位单独处理。
+ */
+function collectNonPathSpans(source: string, node: TreeNode, out: SourceSpan[], inherited: "default" | "text" | "pattern" = "default"): void {
+    if (node.type === "string_literal") {
+        if (inherited !== "default") out.push({start: node.startIndex, end: node.endIndex});
+        return;
+    }
+    if (node.type === "command") {
+        const name = node.childForFieldName("command_name");
+        const commandName = name === null ? "" : normalizeCommandName(unquoteValue(source.slice(name.startIndex, name.endIndex), "pwsh"), "pwsh");
+        const elements = node.childForFieldName("command_elements");
+        if (elements === null) return;
+        let lastParam = "";
+        for (const child of elements.namedChildren) {
+            if (child.type === "command_argument_sep") continue;
+            if (child.type === "command_parameter") {
+                const match = /^[-/]([A-Za-z][A-Za-z0-9]*)/.exec(source.slice(child.startIndex, child.endIndex));
+                lastParam = match === null ? "" : match[1].toLowerCase();
+                continue;
+            }
+            const pattern = PWSH_PATTERN_PARAMS.has(lastParam);
+            const message = !pattern && (isPwshTextCommand(commandName) || isPwshMessageOption(commandName, lastParam)) && isSimpleStringNode(child);
+            collectNonPathSpans(source, child, out, pattern ? "pattern" : message ? "text" : "default");
+            lastParam = "";
+        }
+        return;
+    }
+    if (node.type === "comparison_expression") {
+        const children = node.children;
+        const opIndex = children.findIndex((child) => child.type === "comparison_operator");
+        if (opIndex >= 0) {
+            const operator = normalizePwshOperator(source.slice(children[opIndex].startIndex, children[opIndex].endIndex));
+            if (PWSH_PATTERN_OPERATORS.has(operator)) {
+                for (let index = 0; index < opIndex; index += 1) collectNonPathSpans(source, children[index], out, inherited);
+                for (let index = opIndex + 1; index < children.length; index += 1) collectNonPathSpans(source, children[index], out, "pattern");
+                return;
+            }
+        }
+    }
+    if (node.type === "invokation_expression" || node.type === "invocation_expression" || node.type === "member_call_expression") {
+        let method = "";
+        for (const child of node.children) if (child.type === "member_name") method = source.slice(child.startIndex, child.endIndex).toLowerCase();
+        if (PWSH_STRING_METHODS.has(method)) {
+            for (const child of node.children) {
+                collectNonPathSpans(source, child, out, child.type === "argument_list" ? "text" : inherited);
+            }
+            return;
+        }
+    }
+    for (const child of node.namedChildren) collectNonPathSpans(source, child, out, inherited);
+}
+
+/** 把指定源码区间替换成等长空格，保留引号/结构供后续扫描。 */
+function maskSourceSpans(source: string, spans: readonly SourceSpan[]): string {
+    if (spans.length === 0) return source;
+    const chars = source.split("");
+    for (const span of spans) {
+        for (let index = Math.max(0, span.start); index < Math.min(chars.length, span.end); index += 1) chars[index] = " ";
+    }
+    return chars.join("");
+}
+
+/** 给一个词附上掩码（只在角色为 arg 时使用；text/pattern/remote 由角色直接跳过）。 */
+function withNonPathMask(source: string, node: TreeNode, word: ShellWord): ShellWord {
+    if (word.role !== "arg") return word;
+    const spans: SourceSpan[] = [];
+    collectNonPathSpans(source, node, spans);
+    const raw = source.slice(node.startIndex, node.endIndex);
+    const local = spans.map((span) => ({start: span.start - node.startIndex, end: span.end - node.startIndex}));
+    // 变量展开后的裸相对路径可能让 tree-sitter 走 ERROR 分支；文本兜底仍按
+    // PowerShell 运算符/字符串方法的语法形态掩掉字面量，避免 `/` 回退成路径。
+    const textual = raw
+        .replace(/-(?:replace|split|join|match|notmatch|like|notlike|imatch|inotmatch|ireplace|isplit|csplit|creplace|csplit)\s+(['"])([^'"]*)\1(?:\s*,\s*(['"])([^'"]*)\3)?/gi, (match) => " ".repeat(match.length))
+        .replace(/\s-(?:pattern|filter|include|exclude|searchstring)\s+(['"])([^'"]*)\1/gi, (match) => " ".repeat(match.length))
+        .replace(/(\.(?:Replace|Split|StartsWith|EndsWith|Contains|IndexOf|LastIndexOf|Substring|Trim|TrimStart|TrimEnd|ToLower|ToUpper|Insert|Remove|PadLeft|PadRight)\s*\()([^)]*)(\))/gi, (_match, prefix: string, args: string, suffix: string) => prefix + " ".repeat(args.length) + suffix);
+    if (spans.length === 0 && textual === raw) return word;
+    const maskedRaw = maskSourceSpans(textual, local);
+    return {...word, maskedRaw, maskedValue: unquoteValue(maskedRaw, "pwsh")};
+}
+
+/** 解释器 `-c`/`-e` 代码里的单段 `/Word`（PDF 操作符、正则分隔符）与过度转义测试串。 */
+function maskEmbeddedCodeText(text: string): string {
+    let masked = text.replace(/(?<![A-Za-z0-9_./-])\/(?:[A-Za-z0-9_.-]+)?(?=\s|['"`(),;\]\[{}:])/g, (match) => " ".repeat(match.length));
+    masked = masked.replace(/[A-Za-z]:\\{2,}[^'"\s,;]*/g, (match) => " ".repeat(match.length));
+    return masked;
+}
+
+function isInterpreterCodeOption(commandName: string, lastParam: string): boolean {
+    const base = commandBasename(commandName).toLowerCase();
+    const interpreter = base === "node" || base === "node.exe" || base === "py" || base === "py.exe" || base.startsWith("python");
+    return interpreter && (lastParam === "c" || lastParam === "e");
+}
+
+/** docker/podman 中带值选项（值不是容器内命令；`-v`/`-w` 单独处理）。 */
+const DOCKER_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+    "-e", "--env", "--env-file", "--name", "--network", "--net", "--user", "-u", "--publish", "-p",
+    "--platform", "--label", "-l", "--entrypoint", "--hostname", "-h", "--restart", "--memory", "-m",
+    "--cpus", "--cap-add", "--cap-drop", "--device", "--dns", "--add-host", "--log-driver", "--log-opt",
+    "--volumes-from", "--tmpfs", "--ulimit", "--pid", "--ipc", "--shm-size", "--security-opt", "--group-add",
+    "--link", "--expose", "--health-cmd", "--stop-signal", "--stop-timeout", "--detach-keys", "--pull",
+    "--runtime", "--gpus", "--secret", "--config", "--cidfile", "--env-file", "--cgroupns", "--uts", "--userns"
+]);
+const DOCKER_FLAG_OPTIONS: ReadonlySet<string> = new Set(["--rm", "-d", "--detach", "-i", "--interactive", "-t", "--tty", "--init", "--privileged", "--read-only"]);
+
+/** 给 docker/podman/adb 的参数标 remote-arg；无法确认时原样返回（保守）。 */
+function markRemoteRoles(commandName: string, args: ShellWord[]): ShellWord[] {
+    const base = commandBasename(commandName).toLowerCase();
+    const extra = new Set<number>();
+    let from = -1;
+    if (base === "adb" || base === "adb.exe") {
+        const first = args[0]?.value.toLowerCase() ?? "";
+        if (first === "shell" || first === "exec-out") {
+            from = 1;
+        } else if (first === "pull") {
+            // adb pull <device> <host>：第一个位置参数是设备内路径。
+            if (args.length > 1) extra.add(1);
+        } else if (first === "push") {
+            // adb push <host> <device>：第二个位置参数是设备内路径。
+            if (args.length > 2) extra.add(2);
+        }
+    } else if (base === "docker" || base === "docker.exe" || base === "podman" || base === "podman.exe") {
+        let index = 0;
+        while (index < args.length && args[index].value.startsWith("-")) index += 1;
+        const subcommand = args[index]?.value.toLowerCase() ?? "";
+        index += 1;
+        if (subcommand !== "run" && subcommand !== "create" && subcommand !== "exec") return args;
+        while (index < args.length) {
+            const value = args[index].value;
+            if (!value.startsWith("-")) {
+                index += 1;
+                break;
+            }
+            const option = value.split("=")[0];
+            if (DOCKER_VALUE_OPTIONS.has(option)) {
+                index += value.includes("=") ? 1 : 2;
+                continue;
+            }
+            if (option === "-w" || option === "--workdir") {
+                if (!value.includes("=") && index + 1 < args.length) extra.add(index + 1);
+                index += value.includes("=") ? 1 : 2;
+                continue;
+            }
+            if (option === "-v" || option === "--volume" || option === "--mount") {
+                index += value.includes("=") ? 1 : 2;
+                continue;
+            }
+            if (DOCKER_FLAG_OPTIONS.has(option)) {
+                index += 1;
+                continue;
+            }
+            return args;
+        }
+        from = index;
+    }
+    if (from < 0 && extra.size === 0) return args;
+    return args.map((arg, index) => (from >= 0 && index >= from) || extra.has(index) ? {...arg, role: "remote-arg"} : arg);
+}
+
 /** bash 侧"第一个裸词是模式"的命令（grep/sed/awk 族）。 */
 const BASH_PATTERN_COMMANDS: ReadonlySet<string> = new Set([
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "sed", "awk", "findstr", "perl", "look", "sngrep"
@@ -191,6 +387,104 @@ function commandBasename(name: string): string {
 export function normalizeCommandName(name: string, dialect: ShellDialect): string {
     const base = commandBasename(name.trim());
     return dialect === "pwsh" ? base.toLowerCase() : base;
+}
+
+/**
+ * 只展开同一命令内、无歧义的 PowerShell 字面量赋值（T53）。
+ *
+ * 这是**分析副本**上的近似：不执行脚本、不读环境；变量被重赋值、值里含
+ * 空白/引号或引用了未知变量时保持原样。无法展开就维持原有保守扫描。
+ */
+export function expandPowerShellAssignments(command: string): string {
+    if (typeof command !== "string" || !command.includes("=") || !command.includes("$")) return command;
+    const values = new Map<string, string>();
+    const counts = new Map<string, number>();
+    const assignment = /\$([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(['"])([^'"\r\n]*?)\2/g;
+    for (const match of command.matchAll(assignment)) {
+        const name = match[1] ?? "";
+        const value = match[3] ?? "";
+        counts.set(name, (counts.get(name) ?? 0) + 1);
+        values.set(name, value);
+    }
+    for (const [name, count] of counts) if (count > 1) values.delete(name);
+    if (values.size === 0) return command;
+    const expandValue = (value: string, self: string): string => {
+        let current = value;
+        for (let round = 0; round < 4; round += 1) {
+            const next = current.replace(/\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g, (all, braced: string | undefined, plain: string | undefined) => {
+                const name = braced ?? plain ?? "";
+                if (name === self) return all;
+                return values.get(name) ?? all;
+            });
+            if (next === current) break;
+            current = next;
+        }
+        return current;
+    };
+    for (const [name, value] of [...values]) {
+        const expanded = expandValue(value, name);
+        // 带空白/引号的值在未加引号的上下文会改变词法；保守地不展开。
+        if (/[\s'"]/.test(expanded)) values.delete(name);
+        else values.set(name, expanded);
+    }
+    if (values.size === 0) return command;
+    const expandAt = (text: string, index: number): {text: string; next: number} | undefined => {
+        const rest = text.slice(index);
+        const match = /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/.exec(rest);
+        if (match === null) return undefined;
+        // 赋值左侧的 `$m = ...` 不是变量引用，不能把变量名替换成它的旧值。
+        if (/^\s*=/.test(rest.slice(match[0].length))) return undefined;
+        const name = match[1] ?? match[2] ?? "";
+        const value = values.get(name);
+        if (value === undefined) return undefined;
+        return {text: value, next: index + match[0].length};
+    };
+    let out = "";
+    let quote: "'" | "\"" | undefined;
+    for (let index = 0; index < command.length;) {
+        const char = command[index];
+        if (quote === "'") {
+            out += char;
+            if (char === "'") {
+                if (command[index + 1] === "'") {
+                    out += "'";
+                    index += 2;
+                    continue;
+                }
+                quote = undefined;
+            }
+            index += 1;
+            continue;
+        }
+        if (char === "`" && index + 1 < command.length) {
+            out += command.slice(index, index + 2);
+            index += 2;
+            continue;
+        }
+        if (char === "'" && quote === undefined) {
+            quote = "'";
+            out += char;
+            index += 1;
+            continue;
+        }
+        if (char === "\"") {
+            quote = quote === undefined ? "\"" : undefined;
+            out += char;
+            index += 1;
+            continue;
+        }
+        if (char === "$") {
+            const expanded = expandAt(command, index);
+            if (expanded !== undefined) {
+                out += expanded.text;
+                index = expanded.next;
+                continue;
+            }
+        }
+        out += char;
+        index += 1;
+    }
+    return out;
 }
 
 /**
@@ -425,24 +719,60 @@ function pwshWords(root: TreeNode, source: string): ShellWord[] {
             if (name !== null) out.push({...wordFrom(source, name, "command", "pwsh"), commandName});
             const elements = node.childForFieldName("command_elements");
             if (elements !== null) {
+                const args: ShellWord[] = [];
                 let lastParam = "";
+                let gitSubcommand = "";
+                let gitGrepPatternSeen = false;
+                let gitGrepExpectPattern = false;
+                let gitAfterDoubleDash = false;
                 for (const child of elements.namedChildren) {
                     if (child.type === "command_parameter") {
                         const match = /^[-/]([A-Za-z][A-Za-z0-9]*)/.exec(source.slice(child.startIndex, child.endIndex));
                         lastParam = match === null ? "" : match[1].toLowerCase();
-                        out.push(wordFrom(source, child, "arg", "pwsh", commandName));
+                        const rawParam = source.slice(child.startIndex, child.endIndex).trim();
+                        if (commandName === "git") {
+                            if (rawParam === "--") gitAfterDoubleDash = true;
+                            if (rawParam === "-e" || rawParam === "--regexp") gitGrepExpectPattern = true;
+                        }
+                        args.push(wordFrom(source, child, "arg", "pwsh", commandName));
                         continue;
                     }
                     if (child.type === "command_argument_sep") continue;
                     // 任务 T46：`cmd /c` 的 `/c` 在语法树里是 generic_token（不是
                     // command_parameter），形态会归 abs-path —— 命令开关另立角色。
                     const word = wordFrom(source, child, "arg", "pwsh", commandName);
-                    const role: WordRole = PWSH_PATTERN_PARAMS.has(lastParam)
+                    let gitPattern = false;
+                    if (commandName === "git" && !gitAfterDoubleDash) {
+                        const gitGlobalValue = ["c", "git-dir", "work-tree", "namespace", "config-env"].includes(lastParam);
+                        if (gitSubcommand === "" && !word.value.startsWith("-") && !gitGlobalValue) {
+                            gitSubcommand = word.value.toLowerCase();
+                        } else if (gitSubcommand === "grep" && !gitGrepPatternSeen) {
+                            if (gitGrepExpectPattern) {
+                                gitPattern = true;
+                                gitGrepExpectPattern = false;
+                                gitGrepPatternSeen = true;
+                            } else if (!word.value.startsWith("-") && !["a", "b", "c", "m", "f", "o", "threads"].includes(lastParam)) {
+                                gitPattern = true;
+                                gitGrepPatternSeen = true;
+                            }
+                        }
+                    }
+                    const role: WordRole = gitPattern || PWSH_PATTERN_PARAMS.has(lastParam)
                         ? "pattern-arg"
+                        : (isPwshTextCommand(commandName) || isPwshMessageOption(commandName, lastParam)) && isSimpleStringNode(child)
+                            ? "text-arg"
                         : isWindowsSlashSwitch(commandName, word.value) ? "command-switch" : "arg";
+                    const option = lastParam;
                     lastParam = "";
-                    out.push({...word, role});
+                    let classified: ShellWord = {...word, role};
+                    if (role === "arg" && isInterpreterCodeOption(commandName, option)) {
+                        classified = {...classified, maskedRaw: maskEmbeddedCodeText(classified.raw), maskedValue: maskEmbeddedCodeText(classified.value)};
+                    } else if (role === "arg") {
+                        classified = withNonPathMask(source, child, classified);
+                    }
+                    args.push(classified);
                 }
+                out.push(...markRemoteRoles(commandName, args));
             }
             return;
         }
@@ -729,11 +1059,12 @@ class WordScanner {
     }
 }
 
-/** 按引号外逗号拆 raw（pwsh 数组构造符）；引号内逗号是字符串内容、保留。 */
+/** 按引号/括号外逗号拆 raw（pwsh 数组构造符）；括号内是表达式，不是数组接缝。 */
 function splitRawOnTopLevelCommas(raw: string): string[] {
     const parts: string[] = [];
     let current = "";
     let quote: string | undefined;
+    let depth = 0;
     for (let index = 0; index < raw.length; index += 1) {
         const char = raw[index];
         if (quote !== undefined) {
@@ -760,7 +1091,17 @@ function splitRawOnTopLevelCommas(raw: string): string[] {
             current += char;
             continue;
         }
-        if (char === ",") {
+        if (char === "(" || char === "[" || char === "{") {
+            depth += 1;
+            current += char;
+            continue;
+        }
+        if (char === ")" || char === "]" || char === "}") {
+            depth = Math.max(0, depth - 1);
+            current += char;
+            continue;
+        }
+        if (char === "," && depth === 0) {
             parts.push(current);
             current = "";
             continue;
@@ -819,12 +1160,42 @@ export function parseShellWordsWithOrigin(command: string, dialect: ShellDialect
     let words: ShellWord[];
     let origin: "ast" | "lexical" = "ast";
     try {
+        // 未闭合引号/解析器把整条命令吞成零词：都回落词法，绝不静默少扫。
+        if (hasUnbalancedQuote(command, dialect)) throw new Error("unbalanced quote");
         words = astWords(command, dialect);
+        if (words.length === 0 && command.trim() !== "") throw new Error("empty ast words");
     } catch {
         origin = "lexical";
         words = new WordScanner(command, dialect).scan();
     }
     return {words: dialect === "pwsh" ? splitPwshCommas(words) : words, origin};
+}
+
+function hasUnbalancedQuote(command: string, dialect: ShellDialect): boolean {
+    let quote: string | undefined;
+    for (let index = 0; index < command.length; index += 1) {
+        const char = command[index];
+        if (quote !== undefined) {
+            if (dialect === "pwsh" && char === "`") {
+                index += 1;
+                continue;
+            }
+            if (char === quote) {
+                if (dialect === "pwsh" && command[index + 1] === quote) {
+                    index += 1;
+                    continue;
+                }
+                quote = undefined;
+            }
+            continue;
+        }
+        if (char === "'" || char === "\"") {
+            quote = char;
+            continue;
+        }
+        if (char === "\\" && dialect === "bash") index += 1;
+    }
+    return quote !== undefined;
 }
 
 /**

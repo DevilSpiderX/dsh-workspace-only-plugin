@@ -76,6 +76,24 @@ export function isLearnable(shapeSig: string, token: string): boolean {
 }
 
 /**
+ * L2 策略目录合法性（T53）：扫描器旧版本把 `/`、`\\target\\`、展示文本
+ * 算成目录后，L2 把它们当普通目录学习了。根目录/非绝对形态/含模式字符的
+ * `dir` 永不进入自动通过；合法外部目录不受影响（仍由用户审批学习）。
+ */
+export function isPlausiblePolicyDir(dir: string): boolean {
+    const value = dir.trim();
+    if (value === "" || value === "/" || value === "\\" || /^[A-Za-z]:[\\/]*$/.test(value)) return false;
+    if (!/^(?:[A-Za-z]:[\\/]|\/|\\\\|~[\\/])/.test(value)) return false;
+    if (/[*?"'|&<>\r\n\t]/.test(value)) return false;
+    // `\\server`（无 share 段）或 `\\target\\` 这类转义残留不是可自动放行的 UNC 目录。
+    if (value.startsWith("\\\\")) {
+        const body = value.replace(/^\\+|\\+$/g, "");
+        if (!body.includes("\\")) return false;
+    }
+    return true;
+}
+
+/**
  * 形态签名（归纳键）：`工具|命令|角色|形态|引号` —— 判别维度全部保留、
  * 绝不泛化到裸 token。签名级豁免比"具体 token 放行"安全得多：
  * 它只压掉误报形态的 outside 询问，deny/敏感/硬路径照常。
@@ -212,6 +230,7 @@ export interface AutoApproveParams {
  * 防自我强化。
  */
 export function decidesAutoApprove(params: AutoApproveParams): boolean {
+    if (!isPlausiblePolicyDir(params.input.dir)) return false;
     // 命中组聚合 + deny 传染（整组一票否决）。
     // T45 起：只有**具体**组（dir / tool / command 都不是纯通配）才提供先验；
     // 且多个命中组**不累加**——取样本量最大的那一个（旧实现把全部命中组直接
@@ -371,6 +390,7 @@ export function createLearnService(dbPath: string, options: LearnOptions): Learn
                 if (options.enabled() !== true || !db.available) return;
                 // auto-approved 是学习产物的输出，绝不回流训练（防自我强化）。
                 if (verdict === "auto-approved") return;
+                if (!isPlausiblePolicyDir(input.dir)) return;
                 const kind = verdictClass(verdict);
                 // 只有用户真实表态（allow/user-deny）进策略样本；timeout 类
                 // fail-closed 噪声不进计数（与 L1 的 timeoutCount 口径一致）。
