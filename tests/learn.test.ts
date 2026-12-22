@@ -4,7 +4,7 @@
  */
 import {describe, it} from "node:test";
 import assert from "node:assert/strict";
-import {decidesAutoApprove, decidesExemption, globMatch, isLearnable, matchesGroupRule, policyFeatureKeys, shapeSignature, verdictClass} from "../src/host/learn.ts";
+import {decidesAutoApprove, decidesExemption, globMatch, isLearnable, isPlausiblePolicyDir, matchesGroupRule, policyFeatureKeys, shapeSignature, verdictClass} from "../src/host/learn.ts";
 import type {LearnedPolicy, LlmGroupRule} from "../src/host/learn-db.ts";
 
 describe("verdictClass（学习负样本口径）", () => {
@@ -57,6 +57,24 @@ describe("isLearnable（方向锁：abs-path/硬路径不可学）", () => {
         assert.equal(isLearnable("pwsh|get-item|arg|abs-path|double", "C:\\tmp\\x"), false);
         assert.equal(isLearnable("pwsh||arg|soft-path|none", "C:\\tmp\\x"), false);
         assert.equal(isLearnable("bash|cat|arg|abs-path|none", "~/x"), false);
+    });
+});
+
+describe("isPlausiblePolicyDir（T53：根目录/模式串不自动通过）", () => {
+    it("合法绝对目录仍可学", () => {
+        assert.equal(isPlausiblePolicyDir("D:\\proj"), true);
+        assert.equal(isPlausiblePolicyDir("/c/Code/work"), true);
+        assert.equal(isPlausiblePolicyDir("\\\\server\\share"), true);
+    });
+
+    it("根目录、相对逃逸与模式/展示文本不是可自动通过目录", () => {
+        assert.equal(isPlausiblePolicyDir("/"), false);
+        assert.equal(isPlausiblePolicyDir("C:\\"), false);
+        assert.equal(isPlausiblePolicyDir("\\target\\"), false);
+        assert.equal(isPlausiblePolicyDir("\\\\target\\\\"), false);
+        assert.equal(isPlausiblePolicyDir("relative"), false);
+        assert.equal(isPlausiblePolicyDir("C:\\x|y"), false);
+        assert.equal(isPlausiblePolicyDir(""), false);
     });
 });
 
@@ -115,6 +133,13 @@ describe("decidesAutoApprove（L2 自动通过：三条件 fail-closed）", () =
 
     it("20 次全放行：置信与样本双达标 → 自动通过", () => {
         assert.equal(decide(healthy()), true);
+    });
+
+    it("根目录即使样本全放行也不自动通过", () => {
+        const badInput = {tool: "pwsh", commandName: "docker", dir: "/"};
+        const badKeys = policyFeatureKeys(badInput.tool, badInput.commandName, badInput.dir);
+        const badPolicies = rowsToMap(badKeys.map((key) => policyRow(key.featureKey, key.layer, {sampleCount: 20, allowCount: 20, dir: "/"})));
+        assert.equal(decidesAutoApprove({keys: badKeys, policies: badPolicies, groups: [], input: badInput, threshold: 0.95, minSamples: 5}), false);
     });
 
     it("置信不足（5 次全放行）→ 回弹窗", () => {

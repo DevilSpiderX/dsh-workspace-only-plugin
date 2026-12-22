@@ -1,6 +1,6 @@
 import {homedir, tmpdir} from "node:os";
 import {join, posix, win32} from "node:path";
-import {classifyShape, hasHardPathShape, isRegexShapedText, parseShellWordsWithOrigin, shapeSignature} from "./shell-syntax.ts";
+import {classifyShape, expandPowerShellAssignments, hasHardPathShape, isRegexShapedText, parseShellWordsWithOrigin, shapeSignature} from "./shell-syntax.ts";
 import type {ShellDialect} from "./shell-syntax.ts";
 
 /**
@@ -41,7 +41,7 @@ export interface PathEntry {
  * 审批事件把它写进 `env_snapshot`，回放时才能判断「这条记录是旧逻辑判的」——
  * 没有它，修复后用新逻辑重算旧记录会得出错误的"当时本应放行"结论。
  */
-export const SCANNER_RULESET = "t47";
+export const SCANNER_RULESET = "t48";
 
 /**
  * 路径命中分支的稳定词汇（T47，进 `approval_events.hit_rule`）。
@@ -220,17 +220,18 @@ function pathModuleFor(target: string, root?: string): PathModule {
  * `C:\Code`、bash 里传 `/c/Code/x` 就永远不命中（每次都弹卡片）。**两侧都不是
  * Windows 形态时不做任何归一**：POSIX 主机上的 `/c/Code` 是根下的 `c` 目录。
  */
-export function lexicallyWithin(target: string, root: string): boolean {
+export function lexicallyWithin(target: string, root: string, base: string = root): boolean {
     if (target === "") return true;
     // 家目录展开永远解析不到工作区 root 内部。
     if (HOME_PREFIX.test(target)) return false;
     const windowsContext = WINDOWS_SHAPE(target) || WINDOWS_SHAPE(root);
     const subject = windowsContext && !WINDOWS_SHAPE(target) ? toWindowsSpelling(target) : target;
-    const base = windowsContext && !WINDOWS_SHAPE(root) ? toWindowsSpelling(root) : root;
-    const mod = pathModuleFor(subject, base);
+    const rootSpelling = windowsContext && !WINDOWS_SHAPE(root) ? toWindowsSpelling(root) : root;
+    const mod = pathModuleFor(subject, rootSpelling);
     const fold = (value: string): string => (mod === win32 ? value.toLowerCase() : value);
-    const abs = mod.isAbsolute(subject) ? subject : mod.join(base, subject);
-    const rel = mod.relative(fold(mod.normalize(base)), fold(mod.normalize(abs)));
+    const cwdSpelling = windowsContext && !WINDOWS_SHAPE(base) ? toWindowsSpelling(base) : base;
+    const abs = mod.isAbsolute(subject) ? subject : mod.join(cwdSpelling, subject);
+    const rel = mod.relative(fold(mod.normalize(rootSpelling)), fold(mod.normalize(abs)));
     return rel === "" || (rel !== ".." && !rel.startsWith(`..${mod.sep}`) && !mod.isAbsolute(rel));
 }
 
@@ -380,14 +381,46 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
     // 任务 T3：不做整条命令的 `$HOME` 拒绝 —— 家目录写法按词展开并按真实
     // 路径判定。单引号整词是字面字符串（`echo '$HOME'` 打印文本，不引用路径）。
     // T47：同时拿到数据源（`ast`/`lexical`），逐条目带进 `scanSource`。
-    const {words, origin} = parseShellWordsWithOrigin(command, dialect);
+    // T53：PowerShell 的字面量赋值只用于分析副本；不改写审计里的原始 command。
+    const analysisCommand = dialect === "pwsh" ? expandPowerShellAssignments(command) : command;
+    const {words, origin} = parseShellWordsWithOrigin(analysisCommand, dialect);
+    let cwd = root;
+    let pendingCd: "set" | "push" | undefined;
+    const cwdStack: string[] = [];
+    const within = (path: string): boolean => lexicallyWithin(path, root, cwd);
+    const resolveCwd = (value: string, base: string): string => {
+        const windowsContext = WINDOWS_SHAPE(value) || WINDOWS_SHAPE(base);
+        const mod = pathModuleFor(value, base);
+        const subject = windowsContext && !WINDOWS_SHAPE(value) ? toWindowsSpelling(value) : value;
+        const baseSpelling = windowsContext && !WINDOWS_SHAPE(base) ? toWindowsSpelling(base) : base;
+        return mod.normalize(mod.isAbsolute(subject) ? subject : mod.join(baseSpelling, subject));
+    };
     for (const word of words) {
         if (word.role === "comment") continue;
         // 任务 T46：Windows 原生命令的斜杠开关（`cmd /c`、`cmd /k`、`findstr /R`）
         // 是命令参数、不是路径 —— 不产生路径条目，因而不进 outside/敏感/学习记账。
         // 判据在语法层（`isWindowsSlashSwitch`），三条切词路径共用同一份命令白名单；
         // 引号内的真实路径仍由下方 INTERIOR 扫描照常拦截。
-        if (word.role === "command-switch") continue;
+        if (word.role === "command-switch" || word.role === "text-arg" || word.role === "remote-arg") continue;
+        const commandKey = (word.commandName ?? "").toLowerCase();
+        if (word.role === "command") {
+            if (commandKey === "cd" || commandKey === "set-location" || commandKey === "chdir"
+                || commandKey === "push-location" || commandKey === "pushd") {
+                pendingCd = commandKey === "push-location" || commandKey === "pushd" ? "push" : "set";
+            } else if (commandKey === "pop-location" || commandKey === "popd") {
+                cwd = cwdStack.pop() ?? cwd;
+                pendingCd = undefined;
+            } else {
+                pendingCd = undefined;
+            }
+        }
+        let nextCwd: string | undefined;
+        if (pendingCd !== undefined && word.role === "arg" && !word.value.startsWith("-")) {
+            const expandedCwd = expandHomeSpelling(word.value) ?? word.value;
+            nextCwd = resolveCwd(expandedCwd, cwd);
+            if (pendingCd === "push") cwdStack.push(cwd);
+            pendingCd = undefined;
+        }
         // 保守孪生：去引号保留反斜杠的 raw 形态（Windows 路径完好）与语法层
         // 的反转义 value 两者都判定 —— 过近似是安全方向。
         const rawStripped = word.raw.replace(/^["']+|["']+$/g, "");
@@ -410,11 +443,14 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
             if (shape === "regex-escape" && !hasHardPathShape(t)) continue;
             const entrySig = shapeSignature({tool: dialect, command: word.commandName, role: word.role, shape: shape ?? word.shape, quote: word.quote});
             if (isRegexShapedText(t)) continue;
-            if (word.role === "pattern-arg" && t.startsWith("/") && !hasHardPathShape(t) && !/\s/.test(t) && (t.endsWith("/") || /\/[a-z]{0,3}$/i.test(t))) continue;
+            // T53：语法层确认的 pattern-arg 不再按路径判定；只保留硬路径形态兜底。
+            // 空白分隔的复合模式（tree-sitter 偶尔把 `awk '/x/ /etc/y'` 合成了一个
+            // pattern-arg 词）里可能夹着真实文件参数；这种保守回落到原判定。
+            if (word.role === "pattern-arg" && !hasHardPathShape(t) && !/\s/.test(t)) continue;
             if (word.quote !== "single") {
                 const expanded = expandHomeSpelling(t);
                 if (expanded !== void 0) {
-                    const outside = !lexicallyWithin(expanded, root);
+                    const outside = !within(expanded);
                     found.push({
                         path: expanded,
                         what: "command",
@@ -445,7 +481,7 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
             // 是模式文本、不携带路径。
             if (isRegexOrCommentSlash(t)) continue;
             if (isAbsoluteToken(t)) {
-                const outside = !lexicallyWithin(t, root);
+                const outside = !within(t);
                 found.push({
                     path: t,
                     what: "command",
@@ -457,7 +493,7 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                 continue;
             }
             if (isEscapeToken(t)) {
-                const outside = !lexicallyWithin(t, root);
+                const outside = !within(t);
                 found.push({
                     path: t,
                     what: "command",
@@ -470,7 +506,12 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
             // 内嵌路径（解释器字符串内容，`node -e "..."` 场景）：模式参数位的
             // 文本不是文件访问面，跳过；其余照扫（含形态豁免）。
             if (word.role === "pattern-arg") continue;
-            for (const match of t.matchAll(INTERIOR_PATH)) {
+            // T53：语法层已掩掉正则/字符串方法/展示消息字面量的副本；原始 t 仍用于
+            // 词级绝对/逃逸判定，这里只影响 INTERIOR_PATH 的内嵌扫描。
+            let scanText = t;
+            if (t === word.value && word.maskedValue !== undefined) scanText = word.maskedValue;
+            else if (t === rawStripped && word.maskedRaw !== undefined) scanText = word.maskedRaw.replace(/^["']+|["']+$/g, "");
+            for (const match of scanText.matchAll(INTERIOR_PATH)) {
                 const path = match[1];
                 if (path === "/dev/null" || path.startsWith("/dev/null")) continue;
                 const innerShape = classifyShape(path);
@@ -486,7 +527,7 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                 // 内部的家目录写法同样展开；无法解析的保持 fail-safe。
                 const expandedPath = expandHomeSpelling(path);
                 if (expandedPath !== void 0) {
-                    const outside = !lexicallyWithin(expandedPath, root);
+                    const outside = !within(expandedPath);
                     found.push({
                         path: expandedPath,
                         what: "command",
@@ -509,7 +550,7 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                     });
                     return found;
                 }
-                const outside = !lexicallyWithin(path, root);
+                const outside = !within(path);
                 found.push({
                     path,
                     what: "command",
@@ -520,6 +561,7 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
                 });
             }
         }
+        if (nextCwd !== undefined) cwd = nextCwd;
     }
     return found;
 }
@@ -560,16 +602,9 @@ export function scanTargets(exec: ToolCall, root: string): PathEntry[] {
             const target = pathEntry(args.path, root, `\`${exec.name}\` search path`);
             if (target !== void 0) found.push(target);
         }
-        if (typeof args.pattern === "string" && isAbsoluteOrEscapingPattern(args.pattern)) {
-            found.push({
-                path: args.pattern,
-                what: `\`${exec.name}\` pattern`,
-                outside: true,
-                rule: PATH_RULE.pattern,
-                scanSource: "search-pattern",
-                reason: `\`${exec.name}\` pattern is absolute or escapes the workspace: \`${args.pattern}\``
-            });
-        }
+        // T53：搜索工具的 `pattern` 是正则/文本，不是文件路径；只判定搜索
+        // `path`（及精确工具自己的路径参数）。`outside-pattern` 词汇保留兼容，
+        // 不再由 pattern 实参产生新命中。
         return found;
     }
     if (SHELL_TOOLS.has(exec.name)) {

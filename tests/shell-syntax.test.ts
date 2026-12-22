@@ -2,9 +2,9 @@
  * shell-syntax.ts 单点测试（语法分析层的函数级语义）：命令级集成用例在
  * `scripts/verify-scanner.ts` 的改善/回归组。
  */
-import {describe, it} from "node:test";
+import {before, describe, it} from "node:test";
 import assert from "node:assert/strict";
-import {classifyShape, hasHardPathShape, isRegexShapedText, isWindowsSlashSwitch, parseShellWords, shapeSignature} from "../src/host/shell-syntax.ts";
+import {classifyShape, hasHardPathShape, initSyntaxParsers, isRegexShapedText, isWindowsSlashSwitch, parseShellWords, shapeSignature} from "../src/host/shell-syntax.ts";
 import type {ShellWord} from "../src/host/shell-syntax.ts";
 
 const rolesOf = (command: string, dialect: "bash" | "pwsh" = "bash"): Array<[string, string]> =>
@@ -118,12 +118,19 @@ describe("classifyShape（形态分类）", () => {
 
     it("反斜杠转义序列归 regex-escape，路径样词归 soft-path", () => {
         assert.equal(classifyShape("\\\\target\\\\"), "regex-escape");
+        assert.equal(classifyShape("\\\\src\\\\test\\\\"), "regex-escape");
         assert.equal(classifyShape("\\d"), "regex-escape");
         assert.equal(classifyShape("\\"), "regex-escape");
         assert.equal(classifyShape("\\\\server\\share"), "abs-path");
         assert.equal(classifyShape("foo\\bar"), "soft-path");
         assert.equal(classifyShape("src/x"), "soft-path");
         assert.equal(classifyShape("hello"), void 0);
+    });
+
+    it("T53：多段正则转义不算 UNC；真实 UNC 仍是硬路径", () => {
+        assert.equal(hasHardPathShape("\\\\src\\\\test\\\\"), false);
+        assert.equal(hasHardPathShape("\\\\server\\share\\file"), true);
+        assert.equal(classifyShape("\\\\server\\share\\file"), "abs-path");
     });
 });
 
@@ -156,5 +163,26 @@ describe("shapeSignature（学习层归纳键）", () => {
         );
         assert.equal(shapeSignature({tool: "pwsh", command: "get-childitem", role: "arg", shape: null, quote: "none"}), "pwsh|get-childitem|arg|plain|none");
         assert.equal(shapeSignature({tool: "pwsh", role: "arg", shape: "regex-escape", quote: "single"}), "pwsh||arg|regex-escape|single");
+    });
+});
+
+describe("T53：PowerShell 文本/模式角色", () => {
+    before(async () => {
+        await initSyntaxParsers();
+    });
+
+    it("Write-Output 与 git commit -m 的简单字符串是 text-arg", () => {
+        const text = parseShellWords("Write-Output \"hello /world\"", "pwsh").find((word) => word.value === "hello /world");
+        assert.equal(text?.role, "text-arg");
+        const msg = parseShellWords("git commit -m \"review /counts\"", "pwsh").find((word) => word.value === "review /counts");
+        assert.equal(msg?.role, "text-arg");
+    });
+
+    it("scriptblock 内 -replace 字符串被掩码，pattern-arg 仍是模式", () => {
+        const word = parseShellWords("Get-ChildItem | ForEach-Object { ($_ -replace '/','_') }", "pwsh").find((item) => item.value.includes("-replace"));
+        assert.ok(word?.maskedValue !== undefined);
+        assert.equal(word?.maskedValue?.includes("'/'" ), false);
+        const pattern = parseShellWords("Select-String -Pattern \"/dossiers|dossier\"", "pwsh").find((item) => item.value.includes("dossiers"));
+        assert.equal(pattern?.role, "pattern-arg");
     });
 });

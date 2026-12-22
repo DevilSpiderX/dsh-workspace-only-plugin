@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import {commandNameOf, computeGroupCounts, createLlmTidyService, looksLikeDir, parseTidyOutput, resolveTidyModel} from "../src/host/llm-tidy.ts";
 import {unavailableDb} from "../src/host/learn-db.ts";
 import type {ApprovalEvent, LearnDb, LearnedPolicy, LlmGroupRule} from "../src/host/learn-db.ts";
+import {SCANNER_RULESET} from "../src/host/scanner.ts";
 
 describe("parseTidyOutput（LLM 输出严格校验：只信三段 glob）", () => {
     it("合法输出取 matcher 三段，数字字段一律无视（LLM 无法虚报计数）", () => {
@@ -147,6 +148,8 @@ describe("looksLikeDir（T45：扫描器误报的模式串不进 prompt）", () 
         assert.equal(looksLikeDir("*"), false);
         assert.equal(looksLikeDir("\\target\\"), false);
         assert.equal(looksLikeDir("/fire/|\"/law/|fire/api/v1|law/api/v1"), false);
+        assert.equal(looksLikeDir("/"), false);
+        assert.equal(looksLikeDir("C:\\"), false);
         assert.equal(looksLikeDir("C:\\Code\\*"), false);
         assert.equal(looksLikeDir("relative\\path"), false);
     });
@@ -207,7 +210,8 @@ const sampleEvent = (verdict: string): ApprovalEvent => ({
     verdict,
     channel: "card",
     ms: 10,
-    sessionId: "s1"
+    sessionId: "s1",
+    envSnapshot: JSON.stringify({ruleset: SCANNER_RULESET})
 });
 
 describe("createLlmTidyService（T43：库句柄在用时取当前值 + 等就绪）", () => {
