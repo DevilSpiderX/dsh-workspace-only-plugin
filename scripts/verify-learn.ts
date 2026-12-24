@@ -171,7 +171,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migrator.connect();
     const status = await migrator.status();
     await migrator.disconnect();
-    check("migration history recorded in _migrations", status.length === 7 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion" && status[6].executed === true && status[6].name === "0007_reset_derived_learning", JSON.stringify(status));
+    check("migration history recorded in _migrations", status.length === 8 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion" && status[6].executed === true && status[6].name === "0007_reset_derived_learning" && status[7].executed === true && status[7].name === "0008_reset_derived_learning", JSON.stringify(status));
 }
 
 // --- T53：0007 清空旧规则集派生学习，但审计事件保留 ---
@@ -186,13 +186,35 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     service.close();
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    await migrator.down({step: 1});
+    await migrator.down({step: 2});
     await migrator.up();
     await migrator.disconnect();
     const reopened = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
     await reopened.ready;
     check("0007 clears derived learning (T53)", reopened.db.features().length === 0 && reopened.db.policies().length === 0 && reopened.db.groupRules().length === 0, JSON.stringify({f: reopened.db.features().length, p: reopened.db.policies().length, g: reopened.db.groupRules().length}));
     check("0007 keeps approval audit (T53)", reopened.db.searchApprovals("Where-Object", 10).length === 1);
+    reopened.close();
+}
+
+// --- T54：0008 再次清空旧规则集（t48）派生学习，但审计事件保留 ---
+{
+    const dbPath = join(dir, "learn-reset-derived-t49.sqlite3");
+    const service = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
+    await service.ready;
+    service.db.writeFeature({shape: "pwsh|test-path|string-content|abs-path|none", allowCount: 3, denyCount: 0, timeoutCount: 0, exempt: true, updatedAt: Date.now()});
+    service.db.writePolicy({id: "p2", featureKey: "pwsh|join-path|/", layer: 1, tool: "pwsh", commandName: "join-path", dir: "/", sampleCount: 5, allowCount: 5, denyCount: 0, active: true, source: "stat", updatedAt: Date.now()});
+    service.db.writeGroupRule({id: "g2", matcher: {tool: "pwsh", command: "join-path", dir: "/"}, sampleCount: 5, allowCount: 5, denyCount: 0, active: true, updatedAt: Date.now()});
+    service.db.recordApproval({at: Date.now(), tool: "pwsh", command: "Test-Path -LiteralPath (Join-Path C:\\work\\项目\\思明大队服务器 '.tmp')", commandName: "test-path", dir: "C:\\work\\项目\\思明大队服务器 ", reason: "outside", targets: "[]", sensitive: false, verdict: "once", channel: "panel", ms: 1, sessionId: "s1"});
+    service.close();
+    const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
+    await migrator.connect();
+    await migrator.down({step: 1});
+    await migrator.up();
+    await migrator.disconnect();
+    const reopened = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
+    await reopened.ready;
+    check("0008 clears derived learning (T54)", reopened.db.features().length === 0 && reopened.db.policies().length === 0 && reopened.db.groupRules().length === 0, JSON.stringify({f: reopened.db.features().length, p: reopened.db.policies().length, g: reopened.db.groupRules().length}));
+    check("0008 keeps approval audit (T54)", reopened.db.searchApprovals("Join-Path", 10).length === 1);
     reopened.close();
 }
 
@@ -215,8 +237,8 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("0005 adds all 12 diagnostic columns (T47)", DIAG.every((name) => after.includes(name)), JSON.stringify(after));
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    // 先回滚 0007（no-op）与 T48 的 0006（二次审批审计表），再回滚 0005 的诊断列。
-    const rolledT48 = await migrator.down({step: 2});
+    // 先回滚 0008/0007（no-op）与 T48 的 0006（二次审批审计表），再回滚 0005 的诊断列。
+    const rolledT48 = await migrator.down({step: 3});
     await migrator.disconnect();
     const tableCount = (): number => {
         const db = new DatabaseSync(dbPath, {readOnly: true});
@@ -227,7 +249,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
             db.close();
         }
     };
-    check("0007/0006 down drops the second-opinion audit table (T48/T53)", rolledT48 === 2 && tableCount() === 0, `${rolledT48}/${tableCount()}`);
+    check("0008/0007/0006 down drops the second-opinion audit table (T48/T53/T54)", rolledT48 === 3 && tableCount() === 0, `${rolledT48}/${tableCount()}`);
     const migrator5 = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator5.connect();
     const rolled = await migrator5.down({step: 1});

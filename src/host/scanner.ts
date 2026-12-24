@@ -41,7 +41,7 @@ export interface PathEntry {
  * 审批事件把它写进 `env_snapshot`，回放时才能判断「这条记录是旧逻辑判的」——
  * 没有它，修复后用新逻辑重算旧记录会得出错误的"当时本应放行"结论。
  */
-export const SCANNER_RULESET = "t48";
+export const SCANNER_RULESET = "t49";
 
 /**
  * 路径命中分支的稳定词汇（T47，进 `approval_events.hit_rule`）。
@@ -512,7 +512,11 @@ export function shellEntries(command: unknown, root: string, dialect: ShellDiale
             if (t === word.value && word.maskedValue !== undefined) scanText = word.maskedValue;
             else if (t === rawStripped && word.maskedRaw !== undefined) scanText = word.maskedRaw.replace(/^["']+|["']+$/g, "");
             for (const match of scanText.matchAll(INTERIOR_PATH)) {
-                const path = match[1];
+                // 内嵌扫描的起始分隔符是空白/括号/`=` 时，路径的尾随空白是词法
+                // 分隔符，不属于路径本身：`(Join-Path C:\work\project '.tmp')` 的
+                // 裸参数会被捕成 `C:\work\project `，导致工作区内路径被判越界（T54）。
+                // 引号内则保留尾随空白——POSIX 下它可能是真实文件名的一部分。
+                const path = /^['"`]/.test(match[0]) ? match[1] : match[1].trimEnd();
                 if (path === "/dev/null" || path.startsWith("/dev/null")) continue;
                 const innerShape = classifyShape(path);
                 if (innerShape === "regex-literal" || innerShape === "comment-slash") continue;

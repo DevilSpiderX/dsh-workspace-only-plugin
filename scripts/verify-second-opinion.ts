@@ -28,6 +28,7 @@ import {createSecondOpinionTool, SECOND_OPINION_TOOL} from "../src/host/second-o
 import {openLearnDb} from "../src/host/learn-db.ts";
 import type {LearnDb} from "../src/host/learn-db.ts";
 import {createLlmTidyService} from "../src/host/llm-tidy.ts";
+import {SCANNER_RULESET} from "../src/host/scanner.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const dir = mkdtempSync(join(tmpdir(), "dsh-second-opinion-verify-"));
@@ -98,10 +99,11 @@ const ARGS = {path: "C:\\outside\\report.csv"};
     raw.close();
     const expected = ["id", "at", "session_id", "root_id", "tool", "tool_args", "deny_cause", "deny_code", "reason", "sensitive", "switch_on", "status", "verdict", "model", "prompt_system", "prompt_user", "prompt_digest", "output", "reasoning", "token_id", "ms", "error"];
     check("second_opinion_events has every audited column", expected.every((name) => columns.includes(name)), JSON.stringify(columns));
-    // 回滚：down 删表、up 再加回（与 verify-learn 对 0005 的看守同款）。
+    // 回滚：先撤 0008/0007（派生清理，no-op），再 0006 删表，up 加回。
+    // 与 verify-learn 对 0005 的看守同款。
     const migrator = new Migrator({driver: "sqlite", database: path, directory: join(ROOT, "migrations"), table: "_migrations"});
     await migrator.connect();
-    const down = await migrator.down({step: 1});
+    const down = await migrator.down({step: 3});
     await migrator.disconnect();
     const tableExists = (): boolean => {
         const probe = new DatabaseSync(path, {readOnly: true});
@@ -112,7 +114,7 @@ const ARGS = {path: "C:\\outside\\report.csv"};
             probe.close();
         }
     };
-    check("0006 down drops the audit table", down === 1 && !tableExists());
+    check("0006 down drops the audit table", down === 3 && !tableExists());
     const up = new Migrator({driver: "sqlite", database: path, directory: join(ROOT, "migrations"), table: "_migrations"});
     await up.connect();
     await up.up();
@@ -231,7 +233,8 @@ const ARGS = {path: "C:\\outside\\report.csv"};
     const approval = (verdict: string, tool: string): void => db.recordApproval({
         at: Date.now(), tool, command: "cat /etc/hosts", commandName: "cat", dir: "/etc",
         reason: "outside", targets: "[\"/etc/hosts\"]", sensitive: false,
-        verdict, channel: "panel", ms: 10, sessionId: "s-1"
+        verdict, channel: "panel", ms: 10, sessionId: "s-1",
+        envSnapshot: JSON.stringify({ruleset: SCANNER_RULESET})
     });
     approval("once", "bash");
     approval("llm-approved", "bash");

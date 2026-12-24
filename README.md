@@ -118,6 +118,8 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 
 **T53（规则集 `t48`）**：扫描器按命令语义/参数位区分路径候选与文本——`-replace`/`-split`/`-match` 等运算符右值、字符串方法实参、`Write-Output` 与 `git commit -m` 消息、搜索/模式参数不再当路径（`pattern` 实参不再产生 `outside-pattern`，只扫搜索 `path`）；`docker run/create/exec` 镜像之后的容器路径、`adb shell/exec-out` 与 `adb pull/push` 的设备侧路径不按宿主路径判定，但 `-v`/`--mount` 宿主来源与 `adb push` 宿主文件照常扫描；`python -c`/`node -e` 只取文件 API/明确路径字面量，PDF 操作符 `/Image`、`/XObject` 与过度转义测试串不算路径。顶层字面量 `cd`/`Set-Location` 会更新相对路径基准，同一命令内的简单 PowerShell 字面量变量会展开（未知/动态/重赋值变量保持保守）。`\\src\\test\\` 等多段成对反斜杠归 `regex-escape`，真实 UNC 仍拦。
 
+**T54（规则集 `t49`）**：内嵌路径扫描不再把裸词后的词法空白并入路径——`(Join-Path C:\work\project '.tmp')`、`$root='C:\work\项目\思明大队服务器'; Test-Path (Join-Path $root '.tmp')` 这类写法此前捕成 `C:\work\project ` / `…\思明大队服务器 `，尾随空格让工作区内路径误判为越界（中文目录同样受影响的根因是空格，不是中文被丢弃）。起始分隔符为引号时仍保留尾随空白（POSIX 下可能是真实文件名）；`0008_reset_derived_learning` 清空旧规则集 t48 归纳的派生学习。
+
 学习层从**既有三键判决**自动归纳（不新增任何按钮/选项）：
 
 - 每次 ask 的命中按**形态签名**（五段 `工具|命令|角色|形态|引号`，判别维度全保留、绝不泛化到裸 token；命令段是路径词所属命令的归一名，空串=不可知）记账进 `<DSH_HOME>/dsh-workspace-only-plugin/learn.sqlite3`（`node:sqlite` + Drizzle ORM）；
@@ -165,7 +167,7 @@ schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down
 
 `0006_second_opinion` 是**纯建表**迁移（`second_opinion_events` + 3 个索引），down 直接 DROP 该表。它只存审计副本（提示词与模型返回），撤销不影响门禁语义——没有它时二次审批照常工作，只是失去事后定位能力。
 
-`0007_reset_derived_learning` 清空旧规则集归纳出的 `learned_exemptions` / `learned_policies` / `llm_group_rules`（审计表 `approval_events` / `hit_events` / `llm_tidy_runs` / `second_opinion_events` 保留，不改 verdict）；down 为 no-op，被清空的派生学习无法恢复。LLM 整理只使用当前 `ruleset` 的审批样本，且组规则 `dir` 拒绝文件系统根；L2 自动通过也拒绝根目录/非绝对/含模式字符的 `dir`（`isPlausiblePolicyDir`）。
+`0007_reset_derived_learning` / `0008_reset_derived_learning` 分别清空规则集 `t48` / `t49` 切换前的 `learned_exemptions` / `learned_policies` / `llm_group_rules`（审计表 `approval_events` / `hit_events` / `llm_tidy_runs` / `second_opinion_events` 保留，不改 verdict）；down 为 no-op，被清空的派生学习无法恢复。LLM 整理只使用当前 `ruleset` 的审批样本，且组规则 `dir` 拒绝文件系统根；L2 自动通过也拒绝根目录/非绝对/含模式字符的 `dir`（`isPlausiblePolicyDir`）。
 
 ## deny 原因与 agent 感知（T33）
 
