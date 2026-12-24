@@ -21,6 +21,8 @@
  *      于此（同档位放行、严格更宽档位阶梯、`ctx.sandboxPolicy` 解析）；
  *  12. `dsh-home-paths` 主目录解析，内置默认白名单依赖于此（非空 `$DSH_HOME`
  *      优先、空值视为未设置、波浪号展开、resolve）。
+ *  12b. `dsh-office-kit` 的会话输出目录命名契约（`session-` + sha256(owner) 前
+ *      24 位）与默认 `outputDirectory`，按会话内置白名单依赖于此。
  *  15. `dsh-commands` 命令面（T30）：`/wo-allow` 注册依赖 definition 形状
  *      （`input.hint`/`handler`）、CommandResult 词汇（success/error）与
  *      `command/run`/`command/done` 生命周期。
@@ -401,6 +403,22 @@ function main(): void {
             const shapes = ["function resolveDshHome(", "function expandHomePath(", "fromEnv.trim().length > 0", "return resolve(expandHomePath("];
             const gone = shapes.filter((needle) => !found.text.includes(needle));
             record(gone.length === 0, "home resolution (builtin whitelist)", gone.length === 0 ? void 0 : `home-path contract drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify lib/scanner.js builtinAlwaysDirs before trusting the built-in whitelist`);
+        }
+    }
+
+    // 12b. dsh-office-kit 的按会话输出目录契约：内置白名单的 office-kit 条目
+    //      按 ownerDirectory(owner) 推导路径，必须与宿主的哈希形状与默认输出根一致。
+    {
+        const found = locateLibs("dsh-office-kit", roots);
+        if (found === void 0) {
+            record(false, "office-kit output naming (session whitelist)", "dsh-office-kit not found in any source root — the session-scoped office-kit whitelist cannot be verified");
+        } else {
+            const checks: Array<[RegExp, string]> = [
+                [/session-\$\{\s*createHash\(\s*["']sha256["']\s*\)\s*\.update\(\s*owner\s*\)\s*\.digest\(\s*["']hex["']\s*\)\s*\.slice\(\s*0\s*,\s*24\s*\)\s*\}/u, "ownerDirectory sha256 slice expression"],
+                [/dshHomePath\(\s*["']office-kit["']\s*,\s*["']outputs["']\s*\)/u, "dshHomePath('office-kit', 'outputs') default"]
+            ];
+            const gone = checks.filter(([pattern]) => !pattern.test(found.text)).map(([, name]) => name);
+            record(gone.length === 0, "office-kit output naming (session whitelist)", gone.length === 0 ? void 0 : `office-kit output layout drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify src/host/scanner.ts officeKitSessionOutputDir before trusting the session-scoped whitelist`);
         }
     }
 

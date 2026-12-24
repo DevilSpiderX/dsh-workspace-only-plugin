@@ -12,6 +12,7 @@ import {
     isPlatformTempTarget,
     isPreciselyScanned,
     lexicallyWithin,
+    officeKitSessionOutputDir,
     resolveDshHome,
     scanTargets,
     sensitiveMatch,
@@ -42,8 +43,10 @@ import type {Session} from "@deepseek-ai/dsh-session";
  * danger-full-access / auto）的文件访问都限制在会话工作区内 —— 各模式下行为一致 ——
  * 并带有按会话旁路（任务 B）与持久的 always 白名单（任务 B），外加一份内置默认
  * 白名单：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`（运行时目录，从 `DSH_HOME`
- * 环境变量解析，否则 `~/.dsh`）总是像全局条目一样放行。该默认值按机器在代码里
- * 解析、绝不持久化 —— home 路径因安装而异，任何配置值都无法安全承载它。
+ * 环境变量解析，否则 `~/.dsh`）总是像全局条目一样放行；内置 office-kit 插件的
+ * 输出目录则只豁免当前会话血缘根自己的那份（按会话 ID 的 sha256 前缀匹配）。
+ * 这些默认值按机器、按会话在代码里解析、绝不持久化 —— home 路径与会话身份
+ * 因安装而异，任何配置值都无法安全承载它。
  *
  * 整个限制就是一道门禁：`tools/pre-execute` 处理器把每个引用了会话工作区外路径的
  * 文件类调用都变成一次用户决策。主决策通道是三键提问（"仅此一次 / 总是允许该目录 /
@@ -96,9 +99,10 @@ export const Config = z.object({
      * 同样仅为不炸配置加载而保留接受，**匹配与展示一律软忽略**
      * （不放行、不显示）。
      *
-     * 内置默认值（`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`）刻意不是这里的条目：
-     * 它在门禁时从实时环境解析（见 `builtinAlwaysDirs`），因此能扛过配置替换，
-     * 并在每台机器上保持正确。
+     * 内置默认值（全局的 `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`，以及只限当前
+     * 会话血缘根的 `<DSH_HOME>/office-kit/outputs/session-<sha256 前 24 位>`）刻意
+     * 不是这里的条目：它们在门禁时从实时环境与会话身份解析（见 `builtinAlwaysDirs` /
+     * `officeKitSessionOutputDir`），因此能扛过配置替换，并在每台机器上保持正确。
      */
     always: z.array(z.union([z.string(), z.object({
         session: z.string(),
@@ -536,15 +540,20 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
     /** 白名单命中：目标位于某条 always 目录之内（T3 两侧展开；T20 先比条目归属会话）。 */
     function alwaysAllows(target: string, session: Session | undefined): boolean {
         const resolved = expandHomeSpelling(target) ?? target;
-        // 内置默认白名单（`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`，按机器解析）
+        // 内置默认全局白名单（`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`，按机器解析）
         // 像全局条目一样放行 —— 代码解析、绝不持久化，因此没有设置会烘焙出错误路径，
         // 也没有条目会被误删。deny 规则仍然压过它（它们在门禁里更早返回），敏感文件
         // 维度也不受影响（D5：目录授权从不放行敏感 ask）。
         if (builtinAlwaysDirs().some((dir) => lexicallyWithin(resolved, dir))) return true;
+        // 解析不到会话身份时，会话级条目与 office-kit 输出目录一律不命中（fail-closed 收紧）。
+        const sessionKey = rootSessionIdOf(session, resolveParent);
+        // 内置 office-kit 的输出目录只豁免当前会话血缘根自己的那份：目录名是会话 ID
+        // 的 sha256 前缀，其他会话的目录（以及 outputs/office-kit 根）仍在门禁之内。
+        // 子代理与主会话同一血缘根，共享同一个输出目录。
+        const officeKitDir = officeKitSessionOutputDir(sessionKey);
+        if (officeKitDir !== undefined && lexicallyWithin(resolved, officeKitDir)) return true;
         // T20：会话级条目只在自己的主会话（血缘根）下放行；旧 `{root, dir}`
         // 项目级条目（legacy）软忽略——不匹配；全局字符串条目处处生效。
-        // 解析不到会话身份时会话级条目一律不命中（fail-closed 收紧）。
-        const sessionKey = rootSessionIdOf(session, resolveParent);
         // Config 里的 `{session, dir}` 只剩迁移失败的残留（T25），照旧匹配，
         // 因此迁移完成前授权不会闪断。
         const configHit = alwaysList().some((raw) => {
@@ -569,6 +578,8 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
     function activeAlwaysDirs(session: Session | undefined): string[] {
         const dirs = builtinAlwaysDirs();
         const sessionKey = rootSessionIdOf(session, resolveParent);
+        const officeKitDir = officeKitSessionOutputDir(sessionKey);
+        if (officeKitDir !== undefined && !dirs.includes(officeKitDir)) dirs.push(officeKitDir);
         for (const raw of alwaysList()) {
             const entry = alwaysEntry(raw);
             if (entry === void 0 || entry.kind === "legacy") continue;
@@ -1282,8 +1293,9 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
                 enabled: isEnabled(),
                 // T25：Config 条目 + 全部会话白名单文件条目（按 key 去重）。
                 always: mergedAlwaysList(),
-                // 为这台机器解析好的内置默认白名单（仅供显示：设置行以只读展示；
-                // 授权与移除只动 `always`）。
+                // 为这台机器解析好的内置默认全局白名单（仅供显示：设置行以只读展示；
+                // 授权与移除只动 `always`）。按会话的 office-kit 目录不在全局快照里展示，
+                // 它由门禁与上下文叙述按当前会话血缘根单独匹配。
                 builtinAlways: builtinAlwaysDirs(),
                 deny: denyList(),
                 recent: recentAsks.slice(),

@@ -16,6 +16,7 @@ import {
     isPlatformTempTarget,
     isRegexOrCommentSlash,
     lexicallyWithin,
+    officeKitSessionOutputDir,
     PATH_RULE,
     pathReason,
     sameLocation,
@@ -290,6 +291,21 @@ const builtinCases: [Record<string, string | undefined>, string[]][] = [
     [{DSH_HOME: "~"}, [join(homedir(), "dsh-runtimes", "dsh-primary-runtime")]]
 ];
 /**
+ * 内置 office-kit 输出目录的按会话豁免 —— [owner, env, expectedDir]。
+ * owner 用合成会话 ID（真实会话 ID 不应进入仓库）；期望的哈希前缀由宿主
+ * `ownerDirectory(owner) = "session-" + sha256(owner) 前 24 位` 独立算出。
+ */
+const officeKitCases: [string | undefined, Record<string, string | undefined>, string | undefined][] = [
+    ["session-11111111-1111-4111-8111-111111111111", {DSH_HOME: "C:\\Users\\me\\.dsh"}, "C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5531417537be5f99bb40b2cd"],
+    ["session-11111111-1111-4111-8111-111111111111", {DSH_HOME: "/home/me/.dsh"}, "/home/me/.dsh/office-kit/outputs/session-5531417537be5f99bb40b2cd"],
+    ["session-22222222-2222-4222-8222-222222222222", {DSH_HOME: "C:\\Users\\me\\.dsh"}, "C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5439336469dcd46cf1003e92"],
+    ["session-11111111-1111-4111-8111-111111111111", {}, join(homedir(), ".dsh", "office-kit", "outputs", "session-5531417537be5f99bb40b2cd")],
+    ["session-11111111-1111-4111-8111-111111111111", {DSH_HOME: "   "}, join(homedir(), ".dsh", "office-kit", "outputs", "session-5531417537be5f99bb40b2cd")],
+    // 没有会话身份就不产生豁免（缺失/空值都 fail-closed）。
+    [void 0, {DSH_HOME: "C:\\Users\\me\\.dsh"}, void 0],
+    ["", {DSH_HOME: "C:\\Users\\me\\.dsh"}, void 0]
+];
+/**
  * 敏感文件匹配（任务 T4）—— [value, config, expectedMatchedPattern]。
  * 按 basename 匹配；`allowPatterns` 与 `alwaysPatterns` 可豁免。
  */
@@ -507,6 +523,24 @@ for (const [env, expected] of builtinCases) {
     const ok = JSON.stringify(got) === JSON.stringify(expected);
     if (ok) pass += 1;
     console.log(`${ok ? "PASS" : "FAIL"}  builtin ${JSON.stringify(env.DSH_HOME ?? "(unset)")} => ${JSON.stringify(got)}`);
+}
+for (const [owner, env, expected] of officeKitCases) {
+    total += 1;
+    const got = officeKitSessionOutputDir(owner, env);
+    const ok = got === expected;
+    if (ok) pass += 1;
+    console.log(`${ok ? "PASS" : "FAIL"}  office-kit session ${JSON.stringify(owner ?? "(missing)")} => ${JSON.stringify(got)}`);
+}
+{
+    // 内置 office-kit 输出按会话隔离：同一 DSH_HOME 下只有当前会话的哈希目录命中；
+    // 另一会话、outputs/office-kit 根、仅前缀相似的兄弟目录都不因内置规则放行。
+    total += 1;
+    const env = {DSH_HOME: "C:\\Users\\me\\.dsh"};
+    const own = officeKitSessionOutputDir("session-11111111-1111-4111-8111-111111111111", env);
+    const other = officeKitSessionOutputDir("session-22222222-2222-4222-8222-222222222222", env);
+    const ok = own !== undefined && other !== undefined && lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5531417537be5f99bb40b2cd\\abc.pdf", own) && lexicallyWithin("c:\\users\\me\\.dsh\\OFFICE-KIT\\outputs\\SESSION-5531417537BE5F99BB40B2CD\\nested\\x.pdf", own) && lexicallyWithin(own, own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5439336469dcd46cf1003e92\\abc.pdf", own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs", own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit", own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5531417537be5f99bb40b2cdextra\\x.pdf", own) && !lexicallyWithin(`${other}\\x.pdf`, own);
+    if (ok) pass += 1;
+    console.log(`${ok ? "PASS" : "FAIL"}  office-kit session isolation`);
 }
 {
     // 内置运行时目录覆盖其子树（Windows 上大小写不敏感）且不覆盖旁边任何
