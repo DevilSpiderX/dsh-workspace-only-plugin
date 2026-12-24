@@ -178,7 +178,13 @@ const cases: [string, string, string, ShellDialect?][] = [
     ["$base=\"src/main\"; git ls-tree HEAD -- $base/interfaces/rest/contract", "OK", winRoot, "pwsh"],
     ["Get-Content \"C:\\Users\\me\\secret.txt\"", "FLAG", winRoot, "pwsh"],
     ["cd C:\\outside; ..\\secrets.txt", "FLAG", winRoot, "pwsh"],
-    ["$L='C:\\outside\\law'; Get-Content \"$L\\..\\..\\secret.txt\"", "FLAG", winRoot, "pwsh"]
+    ["$L='C:\\outside\\law'; Get-Content \"$L\\..\\..\\secret.txt\"", "FLAG", winRoot, "pwsh"],
+    // --- T54：内嵌扫描不能把裸路径后的词法空白并入路径（中英文目录同样适用）---
+    ["Test-Path -LiteralPath (Join-Path C:\\work\\project '.tmp')", "OK", winRoot, "pwsh"],
+    ["$root='C:\\work\\project'; Test-Path -LiteralPath (Join-Path $root '.tmp')", "OK", winRoot, "pwsh"],
+    ["Test-Path -LiteralPath (Join-Path C:\\work\\项目\\思明大队服务器 '.tmp')", "OK", "C:\\work\\项目\\思明大队服务器", "pwsh"],
+    ["$root='C:\\work\\项目\\思明大队服务器'; Test-Path -LiteralPath (Join-Path $root '.tmp')", "OK", "C:\\work\\项目\\思明大队服务器", "pwsh"],
+    ["Test-Path -LiteralPath (Join-Path C:\\outside '.tmp')", "FLAG", winRoot, "pwsh"]
 ];
 
 /**

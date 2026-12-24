@@ -87,6 +87,30 @@ describe("shellEntries（T53：命令语义/参数位，文本不再当路径）
     });
 });
 
+describe("shellEntries（T54：裸路径的尾随空白是词法分隔符，不并入路径）", () => {
+    it("Join-Path 的裸参数在中英文工作区路径下不误判越界", () => {
+        for (const root of [winRoot, "C:\\work\\项目\\思明大队服务器"]) {
+            const direct = shellEntries(`Test-Path -LiteralPath (Join-Path ${root} '.tmp')`, root, "pwsh");
+            assert.equal(direct.some((entry) => entry.outside), false, JSON.stringify(direct));
+            assert.equal(direct.some((entry) => entry.path === root), true, JSON.stringify(direct));
+            const expanded = shellEntries(`$root='${root}'; Test-Path -LiteralPath (Join-Path $root '.tmp')`, root, "pwsh");
+            assert.equal(expanded.some((entry) => entry.outside), false, JSON.stringify(expanded));
+            assert.equal(expanded.some((entry) => entry.path === root), true, JSON.stringify(expanded));
+        }
+    });
+
+    it("Join-Path 的外部裸参数仍判越界，路径不带尾随空白", () => {
+        const entries = shellEntries("Test-Path -LiteralPath (Join-Path C:\\outside '.tmp')", winRoot, "pwsh");
+        assert.equal(entries.some((entry) => entry.outside && entry.path === "C:\\outside"), true, JSON.stringify(entries));
+        assert.equal(entries.some((entry) => entry.path.endsWith(" ")), false, JSON.stringify(entries));
+    });
+
+    it("引号内的尾随空白仍属于路径（POSIX 合法文件名）", () => {
+        const entries = shellEntries("node -e \"require('fs').existsSync('/outside/x ')\"", "/work/project");
+        assert.equal(entries.some((entry) => entry.path === "/outside/x " && entry.outside), true, JSON.stringify(entries));
+    });
+});
+
 describe("expandHomeSpelling（家目录写法展开）", () => {
     const env = {HOME: "/home/me", USERPROFILE: "C:\\Users\\me"};
 
