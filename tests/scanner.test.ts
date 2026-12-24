@@ -4,6 +4,8 @@
  */
 import {describe, it} from "node:test";
 import assert from "node:assert/strict";
+import {homedir} from "node:os";
+import {join} from "node:path";
 import {initSyntaxParsers} from "../src/host/shell-syntax.ts";
 import {
     denyMatch,
@@ -13,6 +15,7 @@ import {
     globToRegExp,
     isPlatformTempTarget,
     lexicallyWithin,
+    officeKitSessionOutputDir,
     pathReason,
     sameLocation,
     sensitiveMatch,
@@ -299,5 +302,42 @@ describe("genericTargets（保守扫描，T8）", () => {
             big: "a".repeat(5000)
         }}, winRoot);
         assert.deepEqual(entries.map((entry) => entry.path), ["C:\\outside\\x"]);
+    });
+});
+
+describe("officeKitSessionOutputDir（office-kit 会话输出的内置豁免）", () => {
+    const owner = "session-11111111-1111-4111-8111-111111111111";
+    const other = "session-22222222-2222-4222-8222-222222222222";
+
+    it("目录名对齐宿主 ownerDirectory：session- + sha256(owner) 前 24 位", () => {
+        assert.equal(
+            officeKitSessionOutputDir(owner, {DSH_HOME: "C:\\Users\\me\\.dsh"}),
+            "C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5531417537be5f99bb40b2cd"
+        );
+        assert.equal(
+            officeKitSessionOutputDir(owner, {DSH_HOME: "/home/me/.dsh"}),
+            "/home/me/.dsh/office-kit/outputs/session-5531417537be5f99bb40b2cd"
+        );
+    });
+
+    it("不同会话得到不同目录，且不把原始会话 ID 拼进路径", () => {
+        const mine = officeKitSessionOutputDir(owner, {DSH_HOME: "C:\\Users\\me\\.dsh"});
+        const theirs = officeKitSessionOutputDir(other, {DSH_HOME: "C:\\Users\\me\\.dsh"});
+        assert.notEqual(mine, theirs);
+        assert.equal(mine?.endsWith("session-5531417537be5f99bb40b2cd"), true);
+        assert.equal(theirs?.endsWith("session-5439336469dcd46cf1003e92"), true);
+        assert.equal(mine?.includes(owner), false);
+    });
+
+    it("DSH_HOME 每次解析，未设置或空白都回退 ~/.dsh", () => {
+        const fallback = join(homedir(), ".dsh", "office-kit", "outputs", "session-5531417537be5f99bb40b2cd");
+        assert.equal(officeKitSessionOutputDir(owner, {}), fallback);
+        assert.equal(officeKitSessionOutputDir(owner, {DSH_HOME: "   "}), fallback);
+    });
+
+    it("owner 缺失不产生豁免目录（fail-closed）", () => {
+        const env = {DSH_HOME: "C:\\Users\\me\\.dsh"};
+        assert.equal(officeKitSessionOutputDir(void 0, env), void 0);
+        assert.equal(officeKitSessionOutputDir("", env), void 0);
     });
 });

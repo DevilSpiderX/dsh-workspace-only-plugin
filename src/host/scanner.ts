@@ -1,3 +1,4 @@
+import {createHash} from "node:crypto";
 import {homedir, tmpdir} from "node:os";
 import {join, posix, win32} from "node:path";
 import {classifyShape, expandPowerShellAssignments, hasHardPathShape, isRegexShapedText, parseShellWordsWithOrigin, shapeSignature} from "./shell-syntax.ts";
@@ -192,17 +193,42 @@ export function resolveDshHome(env: EnvVars = process.env): string {
 }
 
 /**
- * 内置默认白名单（总是放行的根）：harness home 下的 DSH 运行时目录 ——
+ * 内置默认全局白名单（总是放行的根）：harness home 下的 DSH 运行时目录 ——
  * `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`，即 Desktop host 安装随附
  * Python/Node/pnpm 载荷的确切根（`desktop-host` 的 `root`）。每次调用都重新
  * 解析、绝不持久化：烘焙的默认值（或持久化的绝对路径）在任何其他机器上都是
  * 错的。返回的条目是普通写法，判定与全局 `always` 条目完全一致 ——
  * 没有会话 root，在哪里都生效（见门禁的 `alwaysAllows`）。
+ *
+ * 内置 office-kit 的输出目录**不**属于这份全局白名单：它是会话私有产物，
+ * 由 {@link officeKitSessionOutputDir} 按当前会话血缘根单独匹配。
  */
 export function builtinAlwaysDirs(env: EnvVars = process.env): string[] {
     const home = resolveDshHome(env);
     const mod = WINDOWS_SHAPE(home) ? win32 : posix;
     return [mod.join(home, "dsh-runtimes", "dsh-primary-runtime")];
+}
+
+/**
+ * 内置 office-kit 插件按会话隔离的输出目录。
+ *
+ * DSH 的 `dsh-office-kit` 把 `document_convert` / `document_recalculate` 的结果
+ * 保存在 `<DSH_HOME>/office-kit/outputs/` 下，目录名由
+ * `ownerDirectory(owner) = "session-" + sha256(owner) 的前 24 位小写 hex` 生成
+ * （宿主 `packages/document/office-kit/src/outputs.ts`）；`owner` 是调用者子代理树
+ * 的**根 Session ID**（同主会话的子代理共享一个目录，见 `tool-document` 的
+ * `outputOwner()`）。这里只接受调用方传入的血缘根 ID，不解析、不枚举其他会话。
+ *
+ * 路径的 home 仍走 {@link resolveDshHome}，每次判定重新解析 DSH_HOME；若 DSH 改了
+ * 哈希形状或把 `outputDirectory` 配到别处，这里算出的目录匹配不上，门禁回到
+ * 询问（fail-closed），不会误放行别的会话。`owner` 缺失时不产生豁免条目。
+ */
+export function officeKitSessionOutputDir(owner: string | undefined, env: EnvVars = process.env): string | undefined {
+    if (owner === undefined || owner === "") return void 0;
+    const home = resolveDshHome(env);
+    const mod = WINDOWS_SHAPE(home) ? win32 : posix;
+    const digest = createHash("sha256").update(owner).digest("hex").slice(0, 24);
+    return mod.join(home, "office-kit", "outputs", `session-${digest}`);
 }
 
 /** 为一对 target/root 选择路径语义：Windows 形态用 win32，其余用 POSIX。 */
