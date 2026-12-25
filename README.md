@@ -97,7 +97,7 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 { "version": 1, "dirs": ["C:\\data\\project-cache\\"] }
 ```
 
-- `<主会话id>` 是授权会话的**血缘根**（T20 语义不变）：主会话及其所有子代理/fork 共享同一个文件，不同主会话互相隔离；`DSH_HOME` 与内置默认白名单同源解析（`$DSH_HOME` 非空白优先，否则 `~/.dsh`）；
+- `<主会话id>` 是授权会话的**血缘根**（T20 语义不变）：主会话及其所有子代理/fork 共享同一个文件，不同主会话互相隔离；`DSH_HOME` / `DSH_AGENTS_HOME` 与内置默认白名单同源解析（非空白环境变量优先，否则 `~/.dsh` / `~/.agents`）；
 - 条目与配置彻底解耦：写/删会话级条目不再触碰 `cordis.patch.yml`，profile 的配置 override 整体替换也冲不掉它们；
 - 读取**实时**生效（每次判定读文件），手工编辑立即可见；文件缺失/损坏按**空列表**处理（fail-closed：只会多问、不会少问）；
 - 同一会话的并发写入串行化（不会互相覆盖）；文件写失败时该次授权回退「仅此一次」并在日志告警；
@@ -106,17 +106,32 @@ dsh plugin --profile web add "github:devilspiderx/dsh-workspace-only-plugin#main
 
 ### 内置默认白名单（不占配置字段）
 
-除配置里的 `always` 外，还有两条**内置默认**免询问规则，都从实时环境解析、绝不持久化：
+除配置里的 `always` 外，还有以下**内置默认**免询问规则，都从实时环境解析、绝不持久化。
 
-1. **DSH 运行时目录（全局）**：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime` 目录树始终按全局条目放行（等效设置页条目，处处生效）。
+#### 全局可读写白名单
+
+1. **DSH 运行时目录**：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime` 目录树始终按全局条目放行（等效设置页条目，处处生效）。
    - 该目录就是 Desktop 把随附 Python/Node/pnpm 分发包安装进去的目标根（宿主 `desktop-host` 的 `root: join(resolveDshHome(), 'dsh-runtimes', 'dsh-primary-runtime')`）。
-2. **内置 office-kit 插件的会话输出目录（仅当前血缘根）**：只自动放行当前会话血缘根自己的 `<DSH_HOME>/office-kit/outputs/session-<sha256(根会话 ID) 前 24 位小写 hex>` 目录树。
+2. **用户 skill 根**：
+   - `<DSH_HOME>/skills`（默认 `~/.dsh/skills`，来源 `user-dsh`）。DSH 的 skill 发现会跳过其 `.system` 子目录，但目录级白名单无法单独排除它。
+   - `<DSH_AGENTS_HOME>`（默认 `~/.agents`；来源共享 agent 配置根，包含 `skills/` 与 `AGENTS.md`）。`$DSH_AGENTS_HOME` 非空白时优先，空白按未设置处理，`~`/`~/`/`~\` 拼写展开后解析为绝对路径。
+   - 这两个是 DSH 的**用户级** skill 根，文件可能被用户要求 agent 直接编辑，所以按全局可写放行。`~/.claude/skills`、`~/.codex/skills` 等不是 DSH 原生 skill 根；DSH 不会仅因它们存在就发现 skill（只有配置进 `customSkillDirs` 才按下面的只读资源处理）。
+3. **内置 office-kit 插件的会话输出目录（仅当前血缘根）**：只自动放行当前会话血缘根自己的 `<DSH_HOME>/office-kit/outputs/session-<sha256(根会话 ID) 前 24 位小写 hex>` 目录树。
    - 目录形状对齐宿主 `@deepseek-ai/dsh-office-kit` 的 `ownerDirectory(owner)`；`owner` 是调用者子代理树的**根 Session ID**（`tool-document` 的 `outputOwner()`），同主会话的子代理共享该目录。
    - office-kit 的默认 `outputDirectory` 是 `dshHomePath('office-kit', 'outputs')`（`packages/document/office-kit/src/index.ts`）。其它会话的目录、`outputs/` 与 `office-kit/` 根本身都不会被这条规则放行；要跨会话读取仍需询问。若 DSH 改了哈希/布局或用户改了 `outputDirectory`，算出的目录匹配不上，门禁继续询问（fail-closed）；`scripts/check-compat.ts` 对 owner 目录命名契约有探测。
 
-home 解析逐条对齐宿主 `resolveDshHome()`（`@deepseek-ai/dsh-home-paths`）：`$DSH_HOME` **非空白**时以它为准（空白值按未设置处理，`~`/`~/`/`~\` 拼写展开，结果解析为绝对路径），否则回退 `~/.dsh`；条目在**每次判定时**从环境与会话身份解析，不写死绝对路径、不持久化进 `cordis.patch.yml`，换机器/换用户自动适配（`check-compat.ts` probe 12 盯住 home 解析契约的漂移）；
+home 解析逐条对齐宿主 `@deepseek-ai/dsh-home-paths` 的 `resolveDshHome()` / `resolveAgentsHome()`：`$DSH_HOME`、`$DSH_AGENTS_HOME` **非空白**时优先（空白按未设置处理），`~`/`~/`/`~\` 拼写展开，结果解析为绝对路径；分别回退 `~/.dsh`、`~/.agents`。条目在**每次判定时**从环境与会话身份解析，不写死绝对路径、不持久化进 `cordis.patch.yml`，换机器/换用户自动适配（`check-compat.ts` probe 12 盯住 home 解析契约的漂移）；
 
-- 设置页「默认白名单（内置）」分组只读展示全局 runtime 的**本机解析结果**，不可移除（要收紧请用 deny 规则，它优先级更高）；office-kit 的按会话目录由门禁与上下文叙述按当前会话血缘根匹配，不进入这份全局展示快照；
+#### 只读内置资源
+
+以下路径不是“全局 always 条目”，只对读取类工具生效；写入、编辑、shell 仍按原规则询问（shell 在 `toolAccessKind` 里一律算写）：
+
+- **附件存储 `<DSH_HOME>/attachments/v1`**：内置 `dsh-attachment-local` 的持久附件根。模型会在文件句柄里收到该根下的只读保存路径，并被告知用文件工具读取（通用文件在 `files/`，图片/CUA 截图对象在 `objects/`）；`read`、`read_image` 对这里免询问。**`glob`/`grep` 对附件仍不放行**：附件是全局内容寻址、不按会话分目录，避免任一会话枚举全部附件。
+- **当前可用 skill 的本地 `resourceBase` 目录**：从 `ctx.skills.list({scope: agent, cwd})` 取 `resourceBase.kind === "directory"` 且没有 `host`（本地）的路径。覆盖 `dsh-doc` 的 references、用户/项目/custom skill、`DSH_BUNDLED_SKILL_DIR`、connector 下载的子指南等（它们都由 skill 正文指引模型按相对路径用文件工具读取）。`read`、`read_image`、`glob`、`grep` 免询问；skills 服务缺席、查询失败或 agent 缺失时为空列表（fail-closed 回到询问）。
+
+只读资源不进入 `alwaysAllows`、全局展示快照或批量放行语义；deny 规则与敏感文件检查在更早的位置，不受它们影响。
+
+- 设置页「默认白名单（内置）」分组只读展示**全局**内置条目的本机解析结果（runtime、`$DSH_HOME/skills`、`$DSH_AGENTS_HOME`），不可移除（要收紧请用 deny 规则，它优先级更高）；office-kit 的按会话目录与只读资源不进入这份全局展示快照；
 - 只放行**越界维度**：deny 规则仍优先压过它；敏感文件（`sensitivePatterns`）照旧弹三键，与目录白名单正交的语义不变。
 
 ## 无感学习层（learn.sqlite3）
@@ -280,7 +295,7 @@ pnpm test -- tests/second-opinion.test.ts
 
 - **deny 规则**优先级最高：命中直接拒绝、不弹窗，压过白名单、会话档位、总开关与平台临时区豁免（设置页可管理）；
 - **会话档位**（composer 旁选择框）决定越界读写要不要问：**仅工作区内**=越界读写都问；**工作区外只读**=越界读放行、越界写问（shell 保守按写）；**完全放开**=越界读写都放行。档位与白名单是**叠加放行**（任一放行即免弹），但压不过 deny 规则，且只影响越界维度；档位的作用域是**血缘根**，主代理与全部子代理同值、任一处修改同步生效；
-- **白名单目录**内免弹，等效工作区内：全局条目（设置页）处处生效；会话级条目（会话页「白名单目录」）仅本会话及其子代理生效（条目绑主会话血缘根，不同主会话互相隔离；存 `sessions/<主会话id>/whitelist.json` 文件，见「会话级白名单文件」）；询问卡片「总是允许本目录」写入**会话级**条目；另有**内置默认条目**：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`（每次判定实时解析，处处生效、不可删除）与当前会话血缘根自己的 `<DSH_HOME>/office-kit/outputs/session-<sha256 前 24 位>`（按会话隔离，跨会话仍询问，见「内置默认白名单」）；
+- **白名单目录**内免弹，等效工作区内：全局条目（设置页）处处生效；会话级条目（会话页「白名单目录」）仅本会话及其子代理生效（条目绑主会话血缘根，不同主会话互相隔离；存 `sessions/<主会话id>/whitelist.json` 文件，见「会话级白名单文件」）；询问卡片「总是允许本目录」写入**会话级**条目；另有**内置默认条目**：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`、`<DSH_HOME>/skills`、`<DSH_AGENTS_HOME>`（默认 `~/.agents`；每次判定实时解析，处处生效、不可删除），当前会话血缘根自己的 `<DSH_HOME>/office-kit/outputs/session-<sha256 前 24 位>`（按会话隔离，跨会话仍询问），以及只读的附件存储与当前可用 skill 的本地资源目录（仅读取类工具，见「内置默认白名单」）；
 - **敏感文件**（`sensitivePatterns` 命中的 basename）**工作区内也弹三键，且不受会话档位影响**（「完全放开」档也弹）：一次调用既越界又敏感只弹一次（原因合并）；"总是允许此类文件"按 **pattern** 持久化（`sensitiveAlways`），与目录白名单正交——"总是允许该目录"不会放行敏感文件；
 - **平台临时区**默认免弹：`%TEMP%`/`os.tmpdir()` 下 `dsh-*` 或 `.dsh-*` 一级子目录（含子树）是 DSH 自己生成的落盘目录——`dsh-subprocess-*`（子进程大输出 spill）、`dsh-spill-*`（工具结果溢出）、`dsh-*`（沙箱受限进程的私有 TEMP）等，工具跟随 `spillPath` 或展开 `%TEMP%` 时不再询问；临时根本身、其下普通文件、其他位置的同名前缀目录照旧弹；
 - 带 `sandbox_permissions` 的升权调用**仅当目标模式严格宽于会话当前模式**（官方升权弹窗必现）时才跳过门禁（避免双弹窗）；重复（等于当前模式）或畸形的升权请求在官方侧**零弹窗**直接放行/报错，一律照走三键门禁，堵死"重复升权绕过"；
@@ -303,7 +318,7 @@ pnpm test -- tests/second-opinion.test.ts
 文案按会话档位裁剪，内容包括：
 
 - **工具口径**（与 `toolAccessKind` 一致）：`read`/`read_image`/`glob`/`grep` 算读；`write`/`edit` 算写；**命令行工具 `bash`/`pwsh` 一律按写计**（命令文本无法静态分辨读写，命令内任何越界路径都弹审批，即使命令只是读）；其他/未知工具保守按写。仅「工作区外只读」档展开此表（该档的口径边界最容易被误解）。
-- **目录白名单列表**：注入当前会话**实际生效**的 always-allowed 目录（全局条目 + 归属本会话（血缘根）的会话级条目（白名单文件） + 内置默认 `dsh-primary-runtime` 与当前会话自己的 office-kit 输出目录），标注"这些目录命中即放行、无提示"；超过 20 条截断显示。白名单变更后下一次上下文组装即生效（文案是活的回调，不是一次性快照）。
+- **目录白名单列表**：注入当前会话**实际生效**的 always-allowed 目录（全局条目 + 归属本会话（血缘根）的会话级条目（白名单文件） + 内置默认 `dsh-primary-runtime`、`$DSH_HOME/skills`、`$DSH_AGENTS_HOME` 与当前会话自己的 office-kit 输出目录），标注"这些目录命中即放行、无提示"；超过 20 条截断显示。白名单变更后下一次上下文组装即生效（文案是活的回调，不是一次性快照）。
 - **不变规则尾注**：三键语义（仅此一次/总是允许该目录/拒绝）、超时与无人应答=拒绝（fail-closed）、敏感文件任何档位都弹、deny 规则最高优先、不要用 `sandbox_permissions` 逃逸（仅严格升权跳过门禁）、卡片弹出后等待用户决策且拒绝后不要原样重试。
 
 「完全放开」档只声明放行范围与残留约束（敏感仍弹、deny 仍拦），不列白名单（全部放行无意义）。

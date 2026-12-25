@@ -5,6 +5,7 @@ import {CHANNEL, CHOICE, createAskFlow, DENY_CAUSE} from "./ask.ts";
 import {createRemoteService} from "./remote-service.ts";
 import {
     builtinAlwaysDirs,
+    builtinReadOnlyAllows,
     denyMatch,
     directoryOf,
     expandHomeSpelling,
@@ -42,11 +43,13 @@ import type {Session} from "@deepseek-ai/dsh-session";
  * Workspace Only：一个全局开关，把每种沙箱模式（read-only / workspace-write /
  * danger-full-access / auto）的文件访问都限制在会话工作区内 —— 各模式下行为一致 ——
  * 并带有按会话旁路（任务 B）与持久的 always 白名单（任务 B），外加一份内置默认
- * 白名单：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`（运行时目录，从 `DSH_HOME`
- * 环境变量解析，否则 `~/.dsh`）总是像全局条目一样放行；内置 office-kit 插件的
- * 输出目录则只豁免当前会话血缘根自己的那份（按会话 ID 的 sha256 前缀匹配）。
- * 这些默认值按机器、按会话在代码里解析、绝不持久化 —— home 路径与会话身份
- * 因安装而异，任何配置值都无法安全承载它。
+ * 全局白名单：`<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`（运行时目录）、
+ * `<DSH_HOME>/skills` 与 `<DSH_AGENTS_HOME>`（默认 `~/.agents`，用户 skill 根）。
+ * 内置 office-kit 插件的输出目录只豁免当前会话血缘根自己的那份（按会话 ID 的
+ * sha256 前缀匹配）。另有只读内置资源：附件存储与当前可用 skill 的本地资源目录
+ * （见 `builtinReadOnlyAllows`），只放宽读取、不放宽写入。这些默认值按机器、
+ * 按会话在代码里解析、绝不持久化 —— home 路径与会话身份因安装而异，任何配置值
+ * 都无法安全承载它。
  *
  * 整个限制就是一道门禁：`tools/pre-execute` 处理器把每个引用了会话工作区外路径的
  * 文件类调用都变成一次用户决策。主决策通道是三键提问（"仅此一次 / 总是允许该目录 /
@@ -99,9 +102,10 @@ export const Config = z.object({
      * 同样仅为不炸配置加载而保留接受，**匹配与展示一律软忽略**
      * （不放行、不显示）。
      *
-     * 内置默认值（全局的 `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`，以及只限当前
-     * 会话血缘根的 `<DSH_HOME>/office-kit/outputs/session-<sha256 前 24 位>`）刻意
-     * 不是这里的条目：它们在门禁时从实时环境与会话身份解析（见 `builtinAlwaysDirs` /
+     * 内置默认值（全局的 `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`、
+     * `<DSH_HOME>/skills`、`<DSH_AGENTS_HOME>`，以及只限当前会话血缘根的
+     * `<DSH_HOME>/office-kit/outputs/session-<sha256 前 24 位>`）刻意不是这里的条目：
+     * 它们在门禁时从实时环境与会话身份解析（见 `builtinAlwaysDirs` /
      * `officeKitSessionOutputDir`），因此能扛过配置替换，并在每台机器上保持正确。
      */
     always: z.array(z.union([z.string(), z.object({
@@ -537,6 +541,40 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         if (recentAsks.length > RECENT_LIMIT) recentAsks.length = RECENT_LIMIT;
     }
 
+    /**
+     * 当前 agent 可用 skill 的本地资源目录（`resourceBase.kind === "directory"`，
+     * 且没有 `host`——远程执行宿主的目录不在本地路径语义内）。这些目录用于让模型
+     * 按 skill 正文的指引读取 references / 脚本等资源，只作只读内置豁免。
+     * skills 服务缺席、无 agent、发现失败或形状异常都返回空列表（fail-closed）。
+     */
+    async function localSkillResourceDirs(agent: unknown, cwd: string): Promise<string[]> {
+        const registry = ctx.get("skills") as {
+            list?: (options: {scope?: unknown; cwd?: string}) => Promise<readonly unknown[]>
+        } | undefined;
+        if (registry === undefined || typeof registry.list !== "function" || agent === undefined) return [];
+        try {
+            const list = await registry.list({scope: agent, cwd});
+            if (!Array.isArray(list)) return [];
+            const dirs = new Set<string>();
+            for (const item of list) {
+                if (item === null || typeof item !== "object") continue;
+                const base = (item as {resourceBase?: unknown}).resourceBase;
+                if (base === null || typeof base !== "object") continue;
+                const record = base as {kind?: unknown; path?: unknown; host?: unknown};
+                if (record.kind !== "directory" || typeof record.path !== "string" || record.path === "" || record.host !== undefined) continue;
+                if (!isAbsolute(record.path)) continue;
+                const absolute = resolve(record.path);
+                // 资源根至少要到某个具体目录；拒绝把文件系统根当成 skill base
+                // （正常 provider 不会给出这种形状，异常时宁可多问）。
+                if (dirname(absolute) === absolute) continue;
+                dirs.add(absolute);
+            }
+            return [...dirs];
+        } catch {
+            return [];
+        }
+    }
+
     /** 白名单命中：目标位于某条 always 目录之内（T3 两侧展开；T20 先比条目归属会话）。 */
     function alwaysAllows(target: string, session: Session | undefined): boolean {
         const resolved = expandHomeSpelling(target) ?? target;
@@ -885,6 +923,8 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         // （且未被显式忽略）。
         const genericScan = readVolatile(config.scanAllTools) === true && !isPreciselyScanned(exec.name) && !stringList(config.scanIgnoreTools, []).includes(exec.name);
         const entries = genericScan ? genericTargets(exec, root) : scanTargets(exec, root);
+        const accessKind = toolAccessKind(exec.name);
+        const recheckRealpath = readVolatile(config.realpathCheck) === true;
         // 任务 T5：deny 规则压过一切 —— 升权跳过、会话旁路、主开关、白名单、
         // 平台临时目录豁免。不弹任何提问。
         const denied = entries.map((entry) => denyMatch(entry.path, denyList())).find((rule) => rule !== void 0);
@@ -899,14 +939,19 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         ensureScopePersisted(session, resolveParent);
         const scope = sessionScope(session, resolveParent);
         if (!isEnabled()) return next();
-        const outsideReadsPass = scope === SCOPE.outsideWrite || (scope === SCOPE.outsideRead && toolAccessKind(exec.name) === "read");
+        const outsideReadsPass = scope === SCOPE.outsideWrite || (scope === SCOPE.outsideRead && accessKind === "read");
+        // skill 资源只对读取类工具有意义；先看有没有越界候选（或需要 realpath 复核），
+        // 避免工作区内普通读取也去触发 skill 发现。查询失败时为空列表，回到原询问流程。
+        const skillDirs = accessKind === "read" && exec.agent !== undefined
+            && (recheckRealpath || entries.some((entry) => entry.outside === true))
+            ? await localSkillResourceDirs(exec.agent, root)
+            : [];
         // 两个正交维度合并为一次提问（任务 T4）：工作区外引用 —— 白名单维度 ——
         // 以及敏感文件名（工作区内也要询问）。平台临时草稿目录对两者都豁免
         // （DSH 自己的溢出/工作目录）。
         // 任务 T11：`realpathCheck` 开启时，词法"内部"命中经 realpath 复核 ——
         // 工作区内真实目标逃逸出去的符号链接翻转为外部，与其他外部引用一样被询问
         // （白名单/deny 匹配仍保持词法）。
-        const recheckRealpath = readVolatile(config.realpathCheck) === true;
         const outside: PathEntry[] = [];
         const sensitive: Array<PathEntry & SensitiveHit> = [];
         const sensitiveSeen = new Set<string>();
@@ -918,7 +963,10 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             // deny（更早）与敏感（下方）判定不受影响。
             // 方向锁：abs-path 形态/硬路径特征不可学、不豁免（isLearnable）。
             const learnedExempt = entry.shapeSig !== void 0 && isLearnable(entry.shapeSig, entry.path) && learnService.isExempt(entry.shapeSig);
-            if (escaped && !outsideReadsPass && !alwaysAllows(entry.path, session) && !learnedExempt) {
+            // 只读内置资源（附件、当前可用 skill 的本地 resourceBase）：仅读取类
+            // 工具可命中；写入/编辑/shell 仍按原规则询问。deny 与敏感判定不受影响。
+            const readOnlyBuiltin = accessKind === "read" && builtinReadOnlyAllows(exec.name, entry.path, skillDirs);
+            if (escaped && !outsideReadsPass && !alwaysAllows(entry.path, session) && !learnedExempt && !readOnlyBuiltin) {
                 // T47：realpath 复核是独立判定分支，`rule` 必须跟着改 —— 否则一行
                 // 记录会把"词法看着在工作区内、实际经符号链接逃逸"记成 `outside-absolute`。
                 outside.push(entry.outside === true ? entry : {

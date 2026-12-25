@@ -23,6 +23,10 @@
  *      优先、空值视为未设置、波浪号展开、resolve）。
  *  12b. `dsh-office-kit` 的会话输出目录命名契约（`session-` + sha256(owner) 前
  *      24 位）与默认 `outputDirectory`，按会话内置白名单依赖于此。
+ *  12c. `dsh-attachment-local` 的持久附件根 `<DSH_HOME>/attachments/v1` 与
+ *      `dsh-llm` 给模型的只读文件句柄，内置只读附件豁免依赖于此。
+ *  12d. `dsh-skill-filesystem` 的用户 skill 根 `<dshHome>/skills` 与
+ *      `<agentsHome>/skills`，用户 skill 根全局白名单与 resourceBase 豁免依赖于此。
  *  15. `dsh-commands` 命令面（T30）：`/wo-allow` 注册依赖 definition 形状
  *      （`input.hint`/`handler`）、CommandResult 词汇（success/error）与
  *      `command/run`/`command/done` 生命周期。
@@ -393,14 +397,21 @@ function main(): void {
     }
 
     // 12. dsh-home-paths 主目录解析（内置默认白名单以同样方式解析 harness
-    //     主目录）：非空 `$DSH_HOME` 优先、空值视为未设置、`~` 写法会展开，
-    //     最终结果解析为绝对路径。
+    //     主目录与共享 agents 根）：非空环境变量优先、空值视为未设置、`~`
+    //     写法会展开，最终结果解析为绝对路径。
     {
         const found = locate("dsh-home-paths", "lib/index.js", roots);
         if (found === void 0) {
             record(false, "home resolution (builtin whitelist)", "dsh-home-paths not found in any source root — the builtinAlwaysDirs home resolution cannot be verified");
         } else {
-            const shapes = ["function resolveDshHome(", "function expandHomePath(", "fromEnv.trim().length > 0", "return resolve(expandHomePath("];
+            const shapes = [
+                "function resolveDshHome(",
+                "function resolveAgentsHome(",
+                "function expandHomePath(",
+                "const AGENTS_HOME_ENV = \"DSH_AGENTS_HOME\"",
+                "fromEnv.trim().length > 0",
+                "return resolve(expandHomePath("
+            ];
             const gone = shapes.filter((needle) => !found.text.includes(needle));
             record(gone.length === 0, "home resolution (builtin whitelist)", gone.length === 0 ? void 0 : `home-path contract drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify lib/scanner.js builtinAlwaysDirs before trusting the built-in whitelist`);
         }
@@ -419,6 +430,39 @@ function main(): void {
             ];
             const gone = checks.filter(([pattern]) => !pattern.test(found.text)).map(([, name]) => name);
             record(gone.length === 0, "office-kit output naming (session whitelist)", gone.length === 0 ? void 0 : `office-kit output layout drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify src/host/scanner.ts officeKitSessionOutputDir before trusting the session-scoped whitelist`);
+        }
+    }
+
+    // 12c. 附件存储：内置只读附件豁免依赖 `<DSH_HOME>/attachments/v1` 这个根，
+    //      以及模型仍会收到该根下的只读文件句柄（dsh-llm 的 fileHandleText）。
+    {
+        const store = locateLibs("dsh-attachment-local", roots);
+        const llm = locateLibs("dsh-llm", roots);
+        if (store === void 0 || llm === void 0) {
+            record(false, "attachment store root (builtin read-only whitelist)", `${store === void 0 ? "dsh-attachment-local" : "dsh-llm"} not found in any source root — the read-only attachment whitelist cannot be verified`);
+        } else {
+            const checks: Array<[boolean, string]> = [
+                [/this\.root\s*=\s*join\(dshHome,\s*["']attachments["']\s*,\s*["']v1["']\s*\)/u.test(store.text), "root = join(dshHome, 'attachments', 'v1')"],
+                [llm.text.includes("verbatim read-only copy saved at"), "fileHandleText read-only saved-path handle"]
+            ];
+            const gone = checks.filter(([ok]) => !ok).map(([, name]) => name);
+            record(gone.length === 0, "attachment store root (builtin read-only whitelist)", gone.length === 0 ? void 0 : `attachment contract drifted in ${store.origin}: missing ${gone.join(", ")} — re-verify src/host/scanner.ts builtinAttachmentDir / builtinReadOnlyAllows before trusting the read-only attachment whitelist`);
+        }
+    }
+
+    // 12d. 用户 skill 根：内置全局白名单的 `<DSH_HOME>/skills` 与
+    //      `<DSH_AGENTS_HOME>` 依赖 skill-filesystem 继续扫描这两个用户根。
+    {
+        const found = locateLibs("dsh-skill-filesystem", roots);
+        if (found === void 0) {
+            record(false, "user skill roots (builtin whitelist)", "dsh-skill-filesystem not found in any source root — the user skill whitelist cannot be verified");
+        } else {
+            const checks: Array<[RegExp, string]> = [
+                [/path:\s*join\(this\.dshHome,\s*["']skills["']\),\s*source:\s*["']user-dsh["']/u, "join(this.dshHome, 'skills') as user-dsh"],
+                [/path:\s*join\(this\.agentsHome,\s*["']skills["']\),\s*source:\s*["']user-agents["']/u, "join(this.agentsHome, 'skills') as user-agents"]
+            ];
+            const gone = checks.filter(([pattern]) => !pattern.test(found.text)).map(([, name]) => name);
+            record(gone.length === 0, "user skill roots (builtin whitelist)", gone.length === 0 ? void 0 : `user skill roots drifted in ${found.origin}: missing ${gone.join(", ")} — re-verify src/host/scanner.ts builtinAlwaysDirs before trusting the user skill whitelist`);
         }
     }
 
