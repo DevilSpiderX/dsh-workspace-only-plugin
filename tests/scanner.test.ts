@@ -8,6 +8,9 @@ import {homedir} from "node:os";
 import {join} from "node:path";
 import {initSyntaxParsers} from "../src/host/shell-syntax.ts";
 import {
+    builtinAlwaysDirs,
+    builtinAttachmentDir,
+    builtinReadOnlyAllows,
     denyMatch,
     directoryOf,
     expandHomeSpelling,
@@ -17,6 +20,7 @@ import {
     lexicallyWithin,
     officeKitSessionOutputDir,
     pathReason,
+    resolveAgentsHome,
     sameLocation,
     sensitiveMatch,
     shellEntries,
@@ -339,5 +343,77 @@ describe("officeKitSessionOutputDir（office-kit 会话输出的内置豁免）"
         const env = {DSH_HOME: "C:\\Users\\me\\.dsh"};
         assert.equal(officeKitSessionOutputDir(void 0, env), void 0);
         assert.equal(officeKitSessionOutputDir("", env), void 0);
+    });
+});
+
+describe("resolveAgentsHome / builtinAlwaysDirs（用户 skill 根）", () => {
+    it("DSH_AGENTS_HOME 非空白优先，Windows/POSIX 保持自身分隔符", () => {
+        assert.equal(resolveAgentsHome({DSH_AGENTS_HOME: "C:\\Users\\me\\agents"}), "C:\\Users\\me\\agents");
+        assert.equal(resolveAgentsHome({DSH_AGENTS_HOME: "C:\\Users\\me\\agents\\"}), "C:\\Users\\me\\agents");
+        assert.equal(resolveAgentsHome({DSH_AGENTS_HOME: "/home/me/agents"}), "/home/me/agents");
+    });
+
+    it("DSH_AGENTS_HOME 未设置或空白回退 ~/.agents", () => {
+        assert.equal(resolveAgentsHome({}), join(homedir(), ".agents"));
+        assert.equal(resolveAgentsHome({DSH_AGENTS_HOME: ""}), join(homedir(), ".agents"));
+        assert.equal(resolveAgentsHome({DSH_AGENTS_HOME: "   "}), join(homedir(), ".agents"));
+    });
+
+    it("builtinAlwaysDirs 包含 runtime、DSH_HOME/skills 与 DSH_AGENTS_HOME", () => {
+        assert.deepEqual(
+            builtinAlwaysDirs({DSH_HOME: "C:\\Users\\me\\.dsh", DSH_AGENTS_HOME: "C:\\Users\\me\\agents"}),
+            [
+                "C:\\Users\\me\\.dsh\\dsh-runtimes\\dsh-primary-runtime",
+                "C:\\Users\\me\\.dsh\\skills",
+                "C:\\Users\\me\\agents"
+            ]
+        );
+        assert.deepEqual(
+            builtinAlwaysDirs({DSH_HOME: "/home/me/.dsh", DSH_AGENTS_HOME: "/home/me/agents"}),
+            [
+                "/home/me/.dsh/dsh-runtimes/dsh-primary-runtime",
+                "/home/me/.dsh/skills",
+                "/home/me/agents"
+            ]
+        );
+    });
+});
+
+describe("builtinAttachmentDir / builtinReadOnlyAllows（只读内置资源）", () => {
+    const env = {DSH_HOME: "C:\\Users\\me\\.dsh", DSH_AGENTS_HOME: "C:\\Users\\me\\agents"};
+    const attachment = "C:\\Users\\me\\.dsh\\attachments\\v1\\files\\ab\\digest\\report.pdf";
+    const skillDir = "C:\\Users\\me\\agents\\skills\\my-skill";
+    const skillFile = `${skillDir}\\references\\guide.md`;
+
+    it("附件根为 <DSH_HOME>/attachments/v1", () => {
+        assert.equal(builtinAttachmentDir(env), "C:\\Users\\me\\.dsh\\attachments\\v1");
+        assert.equal(builtinAttachmentDir({DSH_HOME: "/home/me/.dsh"}), "/home/me/.dsh/attachments/v1");
+    });
+
+    it("附件只对 read / read_image 放行；glob/grep 与写/编辑/shell 均不命中", () => {
+        assert.equal(builtinReadOnlyAllows("read", attachment, [], env), true);
+        assert.equal(builtinReadOnlyAllows("read_image", attachment, [], env), true);
+        for (const tool of ["glob", "grep", "write", "edit", "bash", "pwsh"]) {
+            assert.equal(builtinReadOnlyAllows(tool, attachment, [], env), false, tool);
+        }
+        assert.equal(builtinReadOnlyAllows("read", "C:\\Users\\me\\.dsh\\attachments\\v10\\files\\x", [], env), false);
+    });
+
+    it("本地 skill resourceBase 对所有读工具放行；写/编辑/shell 不命中", () => {
+        for (const tool of ["read", "read_image", "glob", "grep"]) {
+            assert.equal(builtinReadOnlyAllows(tool, skillFile, [skillDir], env), true, tool);
+        }
+        for (const tool of ["write", "edit", "bash", "pwsh"]) {
+            assert.equal(builtinReadOnlyAllows(tool, skillFile, [skillDir], env), false, tool);
+        }
+        assert.equal(builtinReadOnlyAllows("read", "C:\\Users\\me\\agents\\skills\\my-skill-old\\guide.md", [skillDir], env), false);
+        assert.equal(builtinReadOnlyAllows("read", "C:\\Users\\me\\agents\\skills\\other\\guide.md", [skillDir], env), false);
+    });
+
+    it("附件与 skill 目录不互相越权，空 skill 列表也不放行其它路径", () => {
+        assert.equal(builtinReadOnlyAllows("read", skillFile, [], env), false);
+        assert.equal(builtinReadOnlyAllows("read", attachment, [skillDir], env), true);
+        assert.equal(builtinReadOnlyAllows("glob", attachment, [skillDir], env), false);
+        assert.equal(builtinReadOnlyAllows("read", "C:\\Users\\me\\.dsh\\profiles\\desktop\\x", [skillDir], env), false);
     });
 });

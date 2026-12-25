@@ -193,12 +193,34 @@ export function resolveDshHome(env: EnvVars = process.env): string {
 }
 
 /**
- * 内置默认全局白名单（总是放行的根）：harness home 下的 DSH 运行时目录 ——
- * `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`，即 Desktop host 安装随附
- * Python/Node/pnpm 载荷的确切根（`desktop-host` 的 `root`）。每次调用都重新
- * 解析、绝不持久化：烘焙的默认值（或持久化的绝对路径）在任何其他机器上都是
- * 错的。返回的条目是普通写法，判定与全局 `always` 条目完全一致 ——
- * 没有会话 root，在哪里都生效（见门禁的 `alwaysAllows`）。
+ * shared agent 配置根（`DSH_AGENTS_HOME`）解析：非空白环境变量优先，否则
+ * `~/.agents`；波浪号写法展开，结果按自身形态解析为绝对路径。对齐宿主
+ * `@deepseek-ai/dsh-home-paths` 的 `resolveAgentsHome()`，每次调用重新解析，
+ * 不持久化。该根存放用户共享的 `skills/` 与 `AGENTS.md`，是 DSH 的用户 skill
+ * 根之一（另一个是 {@link resolveDshHome} 下的 `skills/`）。
+ */
+export function resolveAgentsHome(env: EnvVars = process.env): string {
+    const fromEnv = env?.DSH_AGENTS_HOME;
+    const selected = typeof fromEnv === "string" && fromEnv.trim() !== "" ? fromEnv : join(homedir(), ".agents");
+    const home = expandTildePath(selected);
+    const mod = WINDOWS_SHAPE(home) ? win32 : posix;
+    return mod.resolve(home);
+}
+
+/**
+ * 内置默认全局白名单（总是放行的根）：
+ *
+ * - `<DSH_HOME>/dsh-runtimes/dsh-primary-runtime`：Desktop host 安装随附
+ *   Python/Node/pnpm 载荷的确切根（`desktop-host` 的 `root`）；
+ * - `<DSH_HOME>/skills`：DSH 的用户 skill 根（`user-dsh`）；
+ * - `<DSH_AGENTS_HOME>`（默认 `~/.agents`）：共享 agent 配置根，包含
+ *   `skills/`（`user-agents`）与 `AGENTS.md`。
+ *
+ * 每次调用都重新解析、绝不持久化：烘焙的默认值（或持久化的绝对路径）在任何
+ * 其他机器上都是错的。返回的条目是普通写法，判定与全局 `always` 条目完全一致
+ * —— 没有会话 root，在哪里都生效（见门禁的 `alwaysAllows`）。用户 skill 目录
+ * 可能被 agent 编辑，所以按可写放行；其它 skill 来源（项目 / custom / bundled /
+ * connector 缓存）只在当前可用时按只读资源豁免，见 {@link builtinReadOnlyAllows}。
  *
  * 内置 office-kit 的输出目录**不**属于这份全局白名单：它是会话私有产物，
  * 由 {@link officeKitSessionOutputDir} 按当前会话血缘根单独匹配。
@@ -206,7 +228,43 @@ export function resolveDshHome(env: EnvVars = process.env): string {
 export function builtinAlwaysDirs(env: EnvVars = process.env): string[] {
     const home = resolveDshHome(env);
     const mod = WINDOWS_SHAPE(home) ? win32 : posix;
-    return [mod.join(home, "dsh-runtimes", "dsh-primary-runtime")];
+    const agentsHome = resolveAgentsHome(env);
+    return [
+        mod.join(home, "dsh-runtimes", "dsh-primary-runtime"),
+        mod.join(home, "skills"),
+        agentsHome
+    ];
+}
+
+/**
+ * 内置 `dsh-attachment-local` 的持久附件根：`<DSH_HOME>/attachments/v1`。
+ * 模型会在文件句柄里收到该根下的只读保存路径（图片/CUA 截图走 `objects/`，
+ * 通用文件走 `files/`），所以它是只读内置资源，而不是可写白名单。
+ */
+export function builtinAttachmentDir(env: EnvVars = process.env): string {
+    const home = resolveDshHome(env);
+    const mod = WINDOWS_SHAPE(home) ? win32 : posix;
+    return mod.join(home, "attachments", "v1");
+}
+
+/** 附件只对按精确路径读取的文件工具放行；不让 glob/grep 枚举全局附件存储。 */
+const ATTACHMENT_EXACT_READERS = new Set(["read", "read_image"]);
+
+/**
+ * 只读内置资源豁免：仅读取类工具可命中，写入/编辑/shell 一律不命中。
+ *
+ * - 附件根 `<DSH_HOME>/attachments/v1` 只放行 `read` / `read_image`（精确路径）；
+ * - `skillDirs` 是当前可用 skill 的本地 `resourceBase` 目录，放行所有读取类工具
+ *   （`read` / `read_image` / `glob` / `grep`），让 skill 能加载 references、列资源。
+ *
+ * deny 规则与敏感文件检查在门禁更早的位置，不受这里影响。`skillDirs` 由调用方
+ * 从实时 skill 注册表解析；查询失败时传空列表即可 fail-closed 回到询问。
+ */
+export function builtinReadOnlyAllows(toolName: string, target: string, skillDirs: readonly string[] = [], env: EnvVars = process.env): boolean {
+    if (toolAccessKind(toolName) !== "read") return false;
+    const resolved = expandHomeSpelling(target, env) ?? target;
+    if (ATTACHMENT_EXACT_READERS.has(toolName) && lexicallyWithin(resolved, builtinAttachmentDir(env))) return true;
+    return skillDirs.some((dir) => typeof dir === "string" && dir !== "" && lexicallyWithin(resolved, dir));
 }
 
 /**

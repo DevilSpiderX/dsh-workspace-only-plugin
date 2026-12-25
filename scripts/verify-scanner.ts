@@ -9,6 +9,8 @@ import {homedir} from "node:os";
 import {join} from "node:path";
 import {
     builtinAlwaysDirs,
+    builtinAttachmentDir,
+    builtinReadOnlyAllows,
     denyMatch,
     directoryOf,
     expandHomeSpelling,
@@ -273,22 +275,36 @@ const homeExpand: [string, Record<string, string | undefined>, string | undefine
     ["~/x", {}, void 0]
 ];
 /**
- * 内置默认白名单 —— [env, expectedDirs]。DSH 运行时目录跟随 `DSH_HOME`，
- * 否则用 `~/.dsh`；join 保留 HOME 自身的分隔符语义，与宿主平台无关。
+ * 内置默认全局白名单 —— [env, expectedDirs]。DSH 运行时与用户 skill 根跟随
+ * `DSH_HOME`，共享 agents 根跟随 `DSH_AGENTS_HOME`，否则分别回退 `~/.dsh` /
+ * `~/.agents`；join 保留各自路径形态的分隔符语义，与宿主平台无关。
  */
-const fallbackBuiltin = [join(homedir(), ".dsh", "dsh-runtimes", "dsh-primary-runtime")];
+const fallbackBuiltin = [
+    join(homedir(), ".dsh", "dsh-runtimes", "dsh-primary-runtime"),
+    join(homedir(), ".dsh", "skills"),
+    join(homedir(), ".agents")
+];
 const builtinCases: [Record<string, string | undefined>, string[]][] = [
-    [{DSH_HOME: "C:\\Users\\me\\.dsh"}, ["C:\\Users\\me\\.dsh\\dsh-runtimes\\dsh-primary-runtime"]],
-    [{DSH_HOME: "C:\\Users\\me\\.dsh\\"}, ["C:\\Users\\me\\.dsh\\dsh-runtimes\\dsh-primary-runtime"]],
-    [{DSH_HOME: "/home/me/.dsh"}, ["/home/me/.dsh/dsh-runtimes/dsh-primary-runtime"]],
-    // 未设置（或为空）DSH_HOME：回退到宿主自身的 `~/.dsh`。
+    [{DSH_HOME: "C:\\Users\\me\\.dsh", DSH_AGENTS_HOME: "C:\\Users\\me\\.agents"}, ["C:\\Users\\me\\.dsh\\dsh-runtimes\\dsh-primary-runtime", "C:\\Users\\me\\.dsh\\skills", "C:\\Users\\me\\.agents"]],
+    [{DSH_HOME: "C:\\Users\\me\\.dsh\\", DSH_AGENTS_HOME: "C:\\Users\\me\\.agents\\"}, ["C:\\Users\\me\\.dsh\\dsh-runtimes\\dsh-primary-runtime", "C:\\Users\\me\\.dsh\\skills", "C:\\Users\\me\\.agents"]],
+    [{DSH_HOME: "/home/me/.dsh", DSH_AGENTS_HOME: "/home/me/.agents"}, ["/home/me/.dsh/dsh-runtimes/dsh-primary-runtime", "/home/me/.dsh/skills", "/home/me/.agents"]],
+    // 未设置（或为空）两个根：回退到宿主自身的 `~/.dsh` 与 `~/.agents`。
     [{}, fallbackBuiltin],
-    [{DSH_HOME: ""}, fallbackBuiltin],
+    [{DSH_HOME: "", DSH_AGENTS_HOME: ""}, fallbackBuiltin],
     // 空白值同样视为未设置（宿主规则：空白覆盖绝不能把 home 解析到工作目录）。
-    [{DSH_HOME: "   "}, fallbackBuiltin],
+    [{DSH_HOME: "   ", DSH_AGENTS_HOME: "   "}, fallbackBuiltin],
     // 波浪号写法按宿主 `expandHomePath` 的同样方式展开。
-    [{DSH_HOME: "~/.dsh"}, fallbackBuiltin],
-    [{DSH_HOME: "~"}, [join(homedir(), "dsh-runtimes", "dsh-primary-runtime")]]
+    [{DSH_HOME: "~/.dsh", DSH_AGENTS_HOME: "~/.agents"}, fallbackBuiltin],
+    [{DSH_HOME: "~", DSH_AGENTS_HOME: "~"}, [join(homedir(), "dsh-runtimes", "dsh-primary-runtime"), join(homedir(), "skills"), homedir()]],
+    // 两个根独立回退：只设置一个时另一个仍回退到自己的默认根。
+    [{DSH_HOME: "C:\\Users\\me\\.dsh"}, ["C:\\Users\\me\\.dsh\\dsh-runtimes\\dsh-primary-runtime", "C:\\Users\\me\\.dsh\\skills", join(homedir(), ".agents")]],
+    [{DSH_AGENTS_HOME: "C:\\Users\\me\\agents"}, [join(homedir(), ".dsh", "dsh-runtimes", "dsh-primary-runtime"), join(homedir(), ".dsh", "skills"), "C:\\Users\\me\\agents"]]
+];
+/** 只读内置资源：附件根跟随 `DSH_HOME`（默认 `~/.dsh`）。 */
+const attachmentCases: [Record<string, string | undefined>, string][] = [
+    [{DSH_HOME: "C:\\Users\\me\\.dsh"}, "C:\\Users\\me\\.dsh\\attachments\\v1"],
+    [{DSH_HOME: "/home/me/.dsh"}, "/home/me/.dsh/attachments/v1"],
+    [{}, join(homedir(), ".dsh", "attachments", "v1")]
 ];
 /**
  * 内置 office-kit 输出目录的按会话豁免 —— [owner, env, expectedDir]。
@@ -524,6 +540,13 @@ for (const [env, expected] of builtinCases) {
     if (ok) pass += 1;
     console.log(`${ok ? "PASS" : "FAIL"}  builtin ${JSON.stringify(env.DSH_HOME ?? "(unset)")} => ${JSON.stringify(got)}`);
 }
+for (const [env, expected] of attachmentCases) {
+    total += 1;
+    const got = builtinAttachmentDir(env);
+    const ok = got === expected;
+    if (ok) pass += 1;
+    console.log(`${ok ? "PASS" : "FAIL"}  attachment-dir ${JSON.stringify(env.DSH_HOME ?? "(unset)")} => ${JSON.stringify(got)}`);
+}
 for (const [owner, env, expected] of officeKitCases) {
     total += 1;
     const got = officeKitSessionOutputDir(owner, env);
@@ -541,6 +564,51 @@ for (const [owner, env, expected] of officeKitCases) {
     const ok = own !== undefined && other !== undefined && lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5531417537be5f99bb40b2cd\\abc.pdf", own) && lexicallyWithin("c:\\users\\me\\.dsh\\OFFICE-KIT\\outputs\\SESSION-5531417537BE5F99BB40B2CD\\nested\\x.pdf", own) && lexicallyWithin(own, own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5439336469dcd46cf1003e92\\abc.pdf", own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs", own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit", own) && !lexicallyWithin("C:\\Users\\me\\.dsh\\office-kit\\outputs\\session-5531417537be5f99bb40b2cdextra\\x.pdf", own) && !lexicallyWithin(`${other}\\x.pdf`, own);
     if (ok) pass += 1;
     console.log(`${ok ? "PASS" : "FAIL"}  office-kit session isolation`);
+}
+{
+    // 用户 skill 根：<DSH_HOME>/skills 与 <DSH_AGENTS_HOME>（整根，包含 AGENTS.md）；
+    // 同 home 的其它目录、前缀相似的兄弟目录不因内置规则放行。
+    total += 1;
+    const dirs = builtinAlwaysDirs({DSH_HOME: "C:\\Users\\me\\.dsh", DSH_AGENTS_HOME: "C:\\Users\\me\\agents"});
+    const ok = dirs.length === 3 && lexicallyWithin("C:\\Users\\me\\.dsh\\skills\\my-skill\\SKILL.md", dirs[1]) && lexicallyWithin("C:\\Users\\me\\agents\\skills\\my-skill\\references\\x.md", dirs[2]) && lexicallyWithin("C:\\Users\\me\\agents\\AGENTS.md", dirs[2]) && !lexicallyWithin("C:\\Users\\me\\.dsh\\profiles\\desktop\\x", dirs[1]) && !lexicallyWithin("C:\\Users\\me\\.dsh\\skills-old\\x", dirs[1]) && !lexicallyWithin("C:\\Users\\me\\agents-old\\x", dirs[2]);
+    if (ok) pass += 1;
+    console.log(`${ok ? "PASS" : "FAIL"}  user skill roots coverage`);
+}
+{
+    // 只读内置资源：附件只放行 read/read_image（不放行 glob/grep，避免枚举全局
+    // 内容寻址附件）；skill resourceBase 放行读工具；写/编辑/shell 一律不命中。
+    const env = {DSH_HOME: "C:\\Users\\me\\.dsh", DSH_AGENTS_HOME: "C:\\Users\\me\\agents"};
+    const skillDir = "C:\\Users\\me\\agents\\skills\\my-skill";
+    const skillFile = `${skillDir}\\references\\guide.md`;
+    const attachment = "C:\\Users\\me\\.dsh\\attachments\\v1\\files\\ab\\digest\\report.pdf";
+    const cases: Array<[string, string, boolean]> = [
+        ["read", attachment, true],
+        ["read_image", attachment, true],
+        ["glob", attachment, false],
+        ["grep", attachment, false],
+        ["write", attachment, false],
+        ["edit", attachment, false],
+        ["bash", attachment, false],
+        ["pwsh", attachment, false],
+        ["read", skillFile, true],
+        ["read_image", skillFile, true],
+        ["glob", skillFile, true],
+        ["grep", skillFile, true],
+        ["write", skillFile, false],
+        ["edit", skillFile, false],
+        ["bash", skillFile, false],
+        ["pwsh", skillFile, false],
+        ["read", "C:\\Users\\me\\.dsh\\profiles\\desktop\\x", false],
+        ["read", "C:\\Users\\me\\.dsh\\attachments\\v10\\files\\x", false],
+        ["read", `${skillDir}-old\\guide.md`, false]
+    ];
+    for (const [tool, target, expected] of cases) {
+        total += 1;
+        const got = builtinReadOnlyAllows(tool, target, [skillDir], env);
+        const ok = got === expected;
+        if (ok) pass += 1;
+        console.log(`${ok ? "PASS" : "FAIL"}  read-only ${tool} ${JSON.stringify(target)} => ${got}`);
+    }
 }
 {
     // 内置运行时目录覆盖其子树（Windows 上大小写不敏感）且不覆盖旁边任何
