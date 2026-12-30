@@ -54,6 +54,7 @@
     "verify-scanner": "node scripts/verify-scanner.ts",
     "verify-allow-command": "node scripts/verify-allow-command.ts",
     "verify-escalation-gate": "node scripts/verify-escalation-gate.ts",
+    "verify-plugin-settings-slot": "node scripts/verify-plugin-settings-slot.ts",
     "verify-second-opinion": "node scripts/verify-second-opinion.ts",
     "check-compat": "node scripts/check-compat.ts",
     "typecheck": "tsc --noEmit",

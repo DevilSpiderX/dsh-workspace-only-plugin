@@ -4,6 +4,7 @@ import {en, zh} from "./locales.ts";
 import {WorkspaceOnlySettingsController} from "./settings-store.ts";
 import type {GatewayConnection, RemoteWithSettings, SettingsState} from "./settings-store.ts";
 import {WorkspaceOnlySection} from "./WorkspaceOnlySection.tsx";
+import {WorkspaceOnlyPluginSettings} from "./WorkspaceOnlyPluginSettings.tsx";
 import {WorkspaceOnlyScopeSelect} from "./WorkspaceOnlyScopeSelect.tsx";
 import {WorkspaceOnlyWhitelistView} from "./WorkspaceOnlyWhitelistView.tsx";
 import {WorkspaceOnlyAskCard} from "./WorkspaceOnlyAskCard.tsx";
@@ -160,6 +161,17 @@ function apply(ctx: ClientContext): void {
         label: () => t("title"),
         inject: injected
     }, WorkspaceOnlySection));
+    // T56：0.4.0-rc.2 的 bundle 详情页在 Settings tab 提供 `plugins.bundle.settings`
+    //（list/root，owner props 带 subject），在插件自有配置之后、组件行之前渲染。
+    // 本 bundle 的 row 与 package 同名，现有 `settings.section` 不会被自动归属到
+    // bundle 页，所以这里显式挂同一个设置页；wrapper 只认本 bundle 的 subject，
+    // 其他插件页返回 null。0.3 宿主没有这个槽位，`slots.inject()` 会等待、不抛错。
+    ctx.slots.inject("plugins.bundle.settings", () => ctx.slots.register({
+        name: "plugins.bundle.settings",
+        id: "workspace-only",
+        order: 0,
+        inject: injected
+    }, WorkspaceOnlyPluginSettings));
     // 任务 D（修订版）：会话档位选择器放在 composer 的工具行里，
     // 与平台权限选择器同级（`conversation.input.permission` 紧挨着这个槽位之前渲染）。
     ctx.slots.inject("conversation.input.left", () => ctx.slots.register({

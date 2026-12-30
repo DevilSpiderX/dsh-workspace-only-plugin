@@ -39,6 +39,9 @@
  *      与 `dsh-sandbox-policy` 同一口径（包缺席时回落 `session.header.cwd`）。
  *  18. 模型目录端点（T39-fix）：0.2.3-alpha.3 起从 `remote.session.modelCatalog()`
  *      迁到 `models` 命名空间的 `catalog()`，插件双路回退。
+ *  19. 插件详情页「设置」槽位（T56，0.4.0-rc.2）：`plugins.bundle.settings` 是
+ *      所有 bundle 共用的 list 槽位，本插件按 subject 只在自己的 bundle 页挂设置页；
+ *      0.3.x 没有该槽位，`slots.inject()` 等待不报错，因此只对 >=0.4 宿主强制检查。
  *
  * 探测按安装版本自适应：0.4.0-rc.2 及 0.3.x，旧版（0.2.2-rc.x）都要能通过，
  * 只有真正的契约漂移才报红（11b 只在出现父级继承能力的宿主上生效）。核对**尚未安装**的 dsh 时用 `--root <node_modules 目录>`
@@ -589,6 +592,35 @@ function main(): void {
         const hasModels = models !== void 0 && models.text.includes("catalog") && (models.text.includes("'models'") || models.text.includes('"models"'));
         const hasLegacy = legacy !== void 0 && legacy.text.includes("modelCatalog");
         record(hasModels || hasLegacy, "model catalog endpoint", hasModels || hasLegacy ? void 0 : "neither models/catalog nor session/modelCatalog is present — the settings sheet can only offer 「跟随当前模型」 (lib/model-catalog.js contract)");
+    }
+
+    // 19. 插件详情页「设置」槽位（T56）：0.4.0-rc.2 的 bundle 详情页在 Settings
+    //     tab 提供 `plugins.bundle.settings`（list/root，owner props 带 subject），
+    //     本插件用它把设置页挂进 Plugins → Workspace Only → 设置。0.3.x 没有这个
+    //     槽位；客户端 `ctx.slots.inject()` 对未声明槽位只等待、不抛错，所以只在
+    //     plugin-manager 版本 >=0.4 时要求它存在；旧宿主只记 note。
+    {
+        const manager = locateLibs("dsh-client-ui-plugin-manager", roots);
+        if (manager === undefined) {
+            console.log("  note: dsh-client-ui-plugin-manager absent — the plugin-detail settings slot cannot be verified");
+        } else {
+            const manifest = locate("dsh-client-ui-plugin-manager", "package.json", roots);
+            let version: string | undefined;
+            try {
+                const parsed = manifest === undefined ? undefined : JSON.parse(manifest.text) as {version?: unknown};
+                if (typeof parsed?.version === "string") version = parsed.version;
+            } catch {
+                // 畸形/缺失 manifest 按未知版本处理：不误报红。
+            }
+            const match = version === undefined ? null : /^(\d+)\.(\d+)\./u.exec(version);
+            const needsSlot = match !== null && (Number(match[1]) > 0 || Number(match[2]) >= 4);
+            if (needsSlot) {
+                const ok = manager.text.includes("plugins.bundle.settings");
+                record(ok, "plugin detail settings slot (T56)", ok ? void 0 : `the plugin-detail settings slot is missing from ${manager.origin} — the Workspace Only settings page cannot appear in Plugins → Workspace Only → Settings on this host`);
+            } else {
+                console.log(`  note: pre-0.4 host (dsh-client-ui-plugin-manager ${version ?? "unknown"}) has no plugins.bundle.settings — the client registration stays inert`);
+            }
+        }
     }
 
     for (const title of passes) console.log(`PASS  ${title}`);
