@@ -19,6 +19,9 @@
  *      client bundle 已经请求过的模块）；
  *  11. `dsh-sandbox`/`dsh-sandbox-policy` 的升权语义，任务 T1 的跳过条件依赖
  *      于此（同档位放行、严格更宽档位阶梯、`ctx.sandboxPolicy` 解析）；
+ *  11b. 0.4.0-rc.2 父级升权继承：PTC 外层批准的模式经 `exec.parent.token` 传给
+ *      `sandboxPolicy.resolve({parent})`，内层调用继承这个**有效模式**；插件的
+ *      「官方必弹窗才跳过」判定必须同源（`src/host/escalation-gate.ts`）；
  *  12. `dsh-home-paths` 主目录解析，内置默认白名单依赖于此（非空 `$DSH_HOME`
  *      优先、空值视为未设置、波浪号展开、resolve）。
  *  12b. `dsh-office-kit` 的会话输出目录命名契约（`session-` + sha256(owner) 前
@@ -37,8 +40,8 @@
  *  18. 模型目录端点（T39-fix）：0.2.3-alpha.3 起从 `remote.session.modelCatalog()`
  *      迁到 `models` 命名空间的 `catalog()`，插件双路回退。
  *
- * 探测按安装版本自适应：新版（0.3.0-rc.1+）与旧版（0.2.2-rc.x）都要能通过，
- * 只有真正的契约漂移才报红。核对**尚未安装**的 dsh 时用 `--root <node_modules 目录>`
+ * 探测按安装版本自适应：0.4.0-rc.2 及 0.3.x，旧版（0.2.2-rc.x）都要能通过，
+ * 只有真正的契约漂移才报红（11b 只在出现父级继承能力的宿主上生效）。核对**尚未安装**的 dsh 时用 `--root <node_modules 目录>`
  * （显式源根，优先级最高）。
  */
 import {closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync} from "node:fs";
@@ -393,6 +396,25 @@ function main(): void {
             const policyShapes = policy === void 0 ? ['"sandboxPolicy" service'] : ['super(ctx, "sandboxPolicy")', "overrideOf"];
             const gone = [...shapes.filter((needle) => !found.text.includes(needle)), ...(policy === void 0 ? policyShapes : policyShapes.filter((needle) => !policy.text.includes(needle)))];
             record(gone.length === 0, "escalation semantics (T1)", gone.length === 0 ? void 0 : `escalation contract drifted: missing ${gone.join(", ")} — re-verify the lib/index.js skip condition before trusting it`);
+        }
+    }
+
+    // 11b. 0.4.0-rc.2 父级升权继承：PTC（run_code）把外层获批的升级登记在
+    //      执行令牌上（`registerExecutionMode`），内层工具调用把 `exec.parent.token`
+    //      传给 `sandboxPolicy.resolve({parent})`，有效模式取父级已登记的模式。
+    //      内层若再带「不宽于这个有效模式」的 sandbox_permissions，官方
+    //      `approveEscalation` 不再弹窗；插件不能再拿会话 standing mode 去判断
+    //      「官方必然弹窗」，否则会静默跳过三键门禁（T55 回归）。
+    //      老宿主没有这组能力：跳过而不报红。
+    {
+        const policy = locateLibs("dsh-sandbox-policy", roots);
+        const inherited = policy !== undefined && policy.text.includes("registerExecutionMode");
+        if (!inherited) {
+            console.log("  note: parent-inherited escalation absent — pre-0.4 host; the gate keeps the standing-mode rule");
+        } else {
+            const shapes = ["registerExecutionMode", "executionModeOverrides", "parentMode", "request.parent"];
+            const gone = shapes.filter((needle) => !policy.text.includes(needle));
+            record(gone.length === 0, "parent-inherited escalation (0.4)", gone.length === 0 ? void 0 : `parent-inherited escalation contract drifted in ${policy.origin}: missing ${gone.join(", ")} — re-verify src/host/escalation-gate.ts passes exec.parent?.token into sandboxPolicy.resolve`);
         }
     }
 

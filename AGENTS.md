@@ -1,6 +1,6 @@
 # AGENTS.md
 
-DeepSeek Harness (dsh) **0.3.x** 插件（已对 **0.3.0-rc.1** 源码逐条核对；0.2.2-rc.x 仍兼容）：在工具层把任意沙箱模式下的文件访问限制在会话工作区内，越界走三键裁决。源码在 `src/`（host 侧 ESM TypeScript、client 侧 React TSX），pnpm + Vite 构建、产物在 `lib/`；**无测试框架、无 lint/format，typecheck（`tsc --noEmit`，strict）进 build 链、类型错误阻断产物入库**。行为矩阵与配置字段表见 `README.md`，本文件不重复。
+DeepSeek Harness (dsh) **0.4.x** 插件（已对 **0.4.0-rc.2** 源码逐条核对；0.3.x 的回落兼容仍保留）：在工具层把任意沙箱模式下的文件访问限制在会话工作区内，越界走三键裁决。源码在 `src/`（host 侧 ESM TypeScript、client 侧 React TSX），pnpm + Vite 构建、产物在 `lib/`；**无测试框架、无 lint/format，typecheck（`tsc --noEmit`，strict）进 build 链、类型错误阻断产物入库**。行为矩阵与配置字段表见 `README.md`，本文件不重复。
 
 ## 命令
 
@@ -14,6 +14,7 @@ node scripts/verify-allow-command.ts   # /wo-allow 目录解析用例，直测 s
 node scripts/verify-learn.ts   # 无感学习层用例（判决分类/形态签名/归纳回撤/L2 意图自动通过/LLM 组规则/库就绪与装配看守/fail-safe），直测 src/host/learn*.ts 与 llm-tidy.ts，不依赖构建与本机 dsh
 node scripts/verify-session-cleanup.ts  # 孤儿会话白名单目录清理用例，直测 src/host/session-cleanup.ts，不依赖构建与本机 dsh
 node scripts/verify-second-opinion.ts   # 超时后二次审批用例（T48）：迁移 up/down、开关关闭零副作用、用户拒绝、一次性令牌、审计完整性、源码看守；直测 src/host/second-opinion*.ts，不依赖构建与本机 dsh
+node scripts/verify-escalation-gate.ts  # 沙箱升权跳过条件（T55，0.4.0-rc.2）：PTC 父级继承矩阵 + 调用点/类型源码看守；直测 src/host/escalation-gate.ts
 node scripts/verify-remote-service.ts   # Remote wire 三方契约看守（形参名 == REMOTE_WIRES == 客户端 args 键）；需先 pnpm build
 node scripts/explain-approval.ts --db <learn.sqlite3> --last [--match <text>]   # 一行自证误判（T47）：用当前扫描器重放该行 tool_args/root/dialect，给出 expected/misjudged/note；--id <uuid>、--format json；只读、不跑迁移
 node scripts/check-compat.ts     # 对本机 dsh 安装做契约自检（看守发布产物 lib/client.js）；--asar <app.asar> 或 DSH_HOME/DSH_ASAR 指定来源；--root <node_modules 目录> 核对未安装的 dsh（优先级最高，配 tmp/compat 的 pack 探针）
@@ -21,6 +22,7 @@ node tmp/smoke/run.mjs            # 端到端 smoke（stub dsh 包 + 真 schemas
 ```
 
 - 改 `src/host/scanner.ts` 或 shell 扫描行为 → 必跑 `verify-scanner.ts`，新用例加进它的 `cases` 数组。
+- 改 `src/host/escalation-gate.ts` 或 `tools/pre-execute` 的升权跳过条件 → 必跑 `verify-escalation-gate.ts`（含调用点源码看守）与 `pnpm test`；0.4 的父令牌/有效模式口径改动必须补矩阵用例。
 - 改 `src/host/**` 纯函数语义 → 跑 `pnpm test`（node:test 单点测试）。**tests/ 与 verify-\* 分工**：`tests/` 是函数级单点断言（快速、可 `--test-name-pattern` 单跑），`scripts/verify-*.ts` 是命令/集成级契约看守（AGENTS 各条目钉的"必跑"不变）——两层用例都补，别只补一边。
 - 改 `src/host/allow-command.ts`（`/wo-allow` 目录解析）→ 必跑 `verify-allow-command.ts`，新用例加进它的 `cases` 数组（用例显式带平台形参 `win32`/`linux`，别依赖跑测机器的 `process.platform`）。
 - 改 `src/host/llm-bridge.ts` 或任何可选宿主服务（`llm`/`agentDefaultModel`）的取用方式 → 必跑 `verify-learn.ts`：它含**源码文本看守**，钉住 `src/host/index.ts` 不出现 `ctx.llm` / `ctx.agentDefaultModel` 直访问、桥接层只经 `services.get()`。
@@ -36,7 +38,7 @@ node tmp/smoke/run.mjs            # 端到端 smoke（stub dsh 包 + 真 schemas
 ## 提交约定
 
 - 提交信息写入 `tmp/commit-msg.txt` 再 `git commit -F tmp/commit-msg.txt`——PowerShell 下 `-m` 会毁掉引号。
-- 提交信息类型前缀用英文（`feat:`/`fix:`/`docs:`/`build:` 等），正文中英文均可，可带任务编号（T1 起连续编号，现状已到 T51）；一个任务一个 commit。
+- 提交信息类型前缀用英文（`feat:`/`fix:`/`docs:`/`build:` 等），正文中英文均可，可带任务编号（T1 起连续编号，现状已到 T55）；一个任务一个 commit。
 - README/docs/代码注释均写中文（提交信息前缀仍用英文）。
 - **缩进用 4 个空格，禁止 tab**（`src/`、`scripts/`、vite 配置、YAML 全适用）；仓库无 formatter 兜底，新代码靠自觉。
 - **变量声明禁止 `var`**：不再重新赋值的用 `const`（含 `const X = class {...}` 这类类表达式），确需重新赋值的用 `let`。
@@ -60,6 +62,7 @@ node tmp/smoke/run.mjs            # 端到端 smoke（stub dsh 包 + 真 schemas
 | `src/host/approval-audit.ts` | **审批事件自证（T47）**：`sanitizeArgsForAudit`（内容类键脱敏留痕）+ `buildGateLayers`/`buildEnvSnapshot`（判定快照）+ `explainApprovalRow`（用当前扫描器重放一行，给出 expected/misjudged/note）；**不 import learn-db**（避免环），可独立测 |
 | `src/host/version.ts` | 插件版本常量（T47）：读 `../package.json` 的 version，用于 `approval_events.env_snapshot` |
 | `src/host/llm-bridge.ts` | 可选宿主服务桥接（T42）：`llm`/`agentDefaultModel` 一律经 `ctx.get()` 取、按最小形态收窄，缺席时 fail-safe 降级，可独立测 |
+| `src/host/escalation-gate.ts` | **沙箱升权跳过判定（T55）**：按 `sandboxPolicy.resolve({session, parent})` 得到的有效模式（含 0.4 的 PTC 父级继承）判断官方是否必弹窗；纯函数、可独立测 |
 | `src/host/allow-command.ts` | `/wo-allow` 输入框命令的目录解析（家目录展开、绝对路径判定、归一化），纯函数、可独立测 |
 | `src/host/remote-service.ts` | client→host 管理 RPC（`workspaceOnly/*`） |
 | `src/client/**` | Web 端 UI 源码（TSX；`index.tsx` 装配 `apply`/`inject`，见下） |
@@ -81,7 +84,7 @@ node tmp/smoke/run.mjs            # 端到端 smoke（stub dsh 包 + 真 schemas
 - **工作区根跟会话当前目录（0.3.0-rc.1）**：门禁边界取 `ctx.get("workingDirectory").get(session)`（`workspaceRootOf`，`index.ts`），`session.header.cwd` 只是**创建时**的原始项目目录、仅作回落。平台的 `sandboxPolicy.resolve()` 与沙箱围栏就是 `workingDirectory.get(session) ?? header.cwd`——插件必须同一口径，否则会话经 `workspace-root/change` 换目录（worktree）后，门禁会把新目录当外部多问、把旧目录当内部静默放行。snapshot 的 `sessions[].cwd` 同源。
 - **deny 的 `info` 必须同时带 `name` 与 `code`**：`dsh-tools` 的 `ToolErrorInfo` 是 `{name, code, reason?}`（`name` 必填，0.2.2 起即如此），三处 deny（deny 规则 / no-agent / 判决）都要 `{name: exec.name, code: "workspace-only/<cause>"}`；缺 `name` 不崩但下游审计/投影拿到不完整的结构化错误身份。
 - **审批绕过 `ApprovalService`**：`approval-compat.ts` 直接 `ctx.waterfall("approval/request")`，刻意不走 `ApprovalService.request()` 的 `never` 策略短路——Full access 会话也要弹窗，这是插件的核心价值。改这里会破坏核心语义。
-- **升权跳过门禁**仅当 `sandbox_permissions` 目标模式**严格宽于**会话当前模式（官方升权弹窗必现时，避免双弹窗）；重复/畸形升权在官方侧零弹窗，必须照走三键。
+- **升权跳过门禁**仅当 `sandbox_permissions` 目标模式**严格宽于本次调用的有效模式**（T55：0.4 的有效模式可含父级继承升权，不是只看会话 standing mode；官方升权弹窗必现时，避免双弹窗）；重复/畸形升权在官方侧零弹窗，必须照走三键。
 - **客户端读「新版本才有」的命名空间必须经 `ctx.get()`**（0.3.0-rc.1 真机冒烟实锤）：cordis 的 ctx 对**未在 `inject` 里声明**的属性访问会**抛错**（`cannot get property "<name>" without inject`，见 `vendor/cordis/src/reflect.ts` 的 proxy get），**不是**返回 undefined。所以 `remote.models` 这类只在 0.3+ 存在的命名空间：
   1. **不能**写进 `inject`——旧宿主（0.2.x）没有该服务，客户端插件会因缺依赖整个不激活；
   2. **不能**写 `ctx.remote.<ns>`——访问即抛，而异常会被设置卡/组件的 `try/catch` 吞掉，症状是「模型列表加载失败，暂时只能跟随当前模型」这种完全指不到根因的文案（真机首次安装就踩到）；
@@ -90,7 +93,8 @@ node tmp/smoke/run.mjs            # 端到端 smoke（stub dsh 包 + 真 schemas
 - **client `require()` 白名单**：只允许平台 module table 已有模块；T18 全压缩后 `check-compat` 探测 7 的文本提取取空集、空真通过（**不再抓越界**），约束靠 vite external 白名单自律 + 运行时加载即炸。0.2 已无 `@deepseek-ai/dsh-client-runtime`，所以自带 ~15 行 snapshot store，别改回官方 store。
 - **`remote-service.ts` 刻意不 import** `@deepseek-ai/dsh-typert-protocol`，binding/descriptor 字面复刻——保持在缺该包的 composition 上可加载。
 - **Remote 方法的 wire 字段名是三方契约**（T22）：Gateway 的 source-mode 用 `Function.prototype.toString()` 从**方法形参名**提取 `args` wire 字段名（`methodParameterNames`），并要求客户端 `args` 键与之精确一致——`lib/` 全压缩产物把形参 mangle 成 `e`/`t`，曾令全部带参端点报 `args fields do not match the descriptor: unexpected "..."`（白名单增删、权限档位 `setScope`、三键 `announce`/`decide` 全数失效；smoke 直测 src 形参名完好、bundle 断言只看 `lib/client.js`，两头都没测到这个盲区）。现在 `REMOTE_WIRES`（`remote-service.ts`，字符串字面量、**免疫压缩**）表驱动生成 strict `InvocationDescriptor` 并 `ctx.typert.register` 注册（Gateway `resolveDescriptor` 优先命中 `ctx.typert.local` 的 strict 定义，wire 与形参名解耦；typert 缺席/注册被拒则降级 source-mode 并告警、不阻塞加载）。三方一致（源码形参名 == `REMOTE_WIRES` == 客户端 `call()` args 键）由 `scripts/verify-remote-service.ts` 看守——**改方法签名或客户端载荷必须同步 `REMOTE_WIRES` 并跑它**。strict 注册撤回后 `local.hasSeen()` 会永久禁用该端点的 SRC 回退（插件卸载后报 `definition-unavailable` 属预期）。
-- **不声明 `peerDependencies` 是有意的**：DSH 内部包以 prerelease（`0.3.0-rc.1`）演进，任何 semver 范围都会误报不兼容；兼容性只信 `check-compat.ts`。
+- **`peerDependencies` 是宿主契约声明（T55 起）**：`package.json` 列出直接 import 的宿主包，`@deepseek-ai/dsh-*` 统一范围 `>=0.3.0-rc.1 <0.5.0-0`，`@deepseek-ai/cordis` `>=4.2.0 <5.0.0`，`@deepseek-ai/schemastery` `>=3.20.0 <4.0.0`。**没有 `engines.dsh` 时**，DSH 的 `evaluatePluginCompatibility`（`packages/boot/app-boot/src/plugin-compatibility.ts`）会逐个把 `@deepseek-ai/dsh`/`@deepseek-ai/dsh-*` peer 与运行版本做 `semver.satisfies(version, range, {includePrerelease: true})`——**任何 dsh peer 范围都参与兼容判定、必须全部覆盖目标版本**；`cordis`/`schemastery` 不参与该判定。不要加 `engines.dsh` 来"盖住"peer（它单独决定、会忽略全部 peer），除非决定只由它管。改范围后同步 README 并用目标源码的 `evaluatePluginCompatibility` 真跑矩阵；0.2.2-rc.x 不在声明支持内（自 T51 起运行依赖 0.3 才并入的 `dsh-session-store`）。API 漂移仍信 `check-compat.ts`。
+- **沙箱升权的「官方必弹窗」判定必须按有效模式（T55，0.4.0-rc.2）**：`src/host/escalation-gate.ts` 的 `isGuaranteedEscalationPrompt` 只接受「`sandbox_permissions` 在 `ESCALATION_TARGETS` ∧ justification 非空 ∧ 目标严格宽于本次调用的**有效模式**」；有效模式由 `sandboxPolicy.resolve({session, parent: exec.parent?.token})` 求（0.4 的 PTC 外层获批升级经执行令牌继承到内层，内层请求等于/更窄于继承后模式时 `approveEscalation` 零弹窗，旧实现对 standing mode 比较会误以为官方必弹窗而 `next()` 漏过门禁）。`parentToken` 只有 `typeof === "symbol"` 才放进请求；服务缺席/抛错/未知档位一律返回 false。0.3 无 `exec.parent` → 请求不带 `parent` 字段，行为不变。看守：`tests/escalation-gate.test.ts` + `scripts/verify-escalation-gate.ts`（含调用点传 token、`PreExecuteCall.parent` 声明、旧 `standingModeOf` 已删的源码看守）+ `check-compat` 探测 11b（旧宿主自动跳过）。
 - **check-compat 的词汇探测查全包 `lib/`**（T39）：0.2.2-rc.3 起 dsh-tools 等平台包拆多 chunk（`lib/index.js`/`lib/pipeline.js`/`shared-*.js`），pre-execute 词汇实际在 `lib/pipeline.js`——只查 `lib/index.js` 会把打包布局变化误报成契约漂移（2026-11 实锤：探测 2 全部 5 词 missing 假红，词汇在 pipeline.js 里形态完好）。词汇存在性探测（2/15）走 `locateLibs` 聚合 `<pkg>/lib/` 全部 `.js` 文本（asar walk + 本地目录递归）：词汇落在哪个 chunk 是打包布局、不是契约，存在即真。**0.3.0-rc.1 起探测 8/14 换真源**：官方 client bundle 统一改用 `<pkg>/client` specifier、自家产物又是 oxc 全压缩（`factory` 参数被 mangle 成 `e`，`require("...")` 正则取空集、空真通过），旧「已发布 bundle 请求过该 id」判据会假红/假绿；现在直接查 `@deepseek-ai/dsh-client-web` 的 `PLATFORM_MODULES` 文本（`moduleTableHas`：包根与 `<id>/client` 两种写法都算在表里，带引号边界防 `react` 命中 `react-dom`），无该包时回落旧判据。探测 17（工作区根）与 18（模型目录端点）同样按安装版本自适应。**核对未安装的 dsh**：`--root <node_modules 目录>` 显式源根优先级最高（`tmp/compat/` 放 pack 出来的 0.3.0-rc.1 探针，`tmp/` 不入库）。
 - **`.volatile()` 配置字段**（`enabled`/`always`/`sensitiveAlways`/`deny`）与设置表单共享同一实时引用，运行时写回走设置服务——别深拷贝。**集合元素的形状必须被 Config schema 收纳**：`always` 三种条目（字符串=全局、`{session, dir}`=T20 会话级绑主会话血缘根、`{root, dir}`=T9 旧项目级仅保留接受、匹配与展示软忽略）都在 `z.union` 里；只声明过 `z.string()` 的那版会让每次对象条目写回被 schemastery 打回，症状极具误导性——卡片「总是允许该目录」静默降级为仅此一次（`grant()` 的 catch 吞掉错误）、白名单视图添加无反应，而设置页的全局添加（字符串）照常工作。新增条目形状先改 schema（`tmp/probe-always-schema.mjs` 守 round-trip）。
 - **会话级白名单是文件、不是 Config**（T25，`session-whitelist.ts`）：`{session, dir}` 条目持久化到 `<DSH_HOME>/dsh-workspace-only-plugin/sessions/<血缘根id>/whitelist.json`（`{version, dirs}`），**绝不写进 `Config.always`**（那里只留全局字符串条目）。`always` 的 `z.union` 仍接受 `{session, dir}` ——旧配置/迁移失败残留要能加载，启动时 `migrateSessionWhitelist` 自动搬迁（逐组提交：文件写成功才从 Config 清理，失败组留着下次重试；读取路径合并两边按 key 去重，竞态不闪断）。失败方向 fail-closed：文件缺失/损坏=空列表（多问）、非法会话 id（含路径分隔符等）=拒写回退仅此一次、写失败=grant 回退仅此一次；同会话写入按 promise 链串行。匹配/叙述/快照三处都要合并文件条目（`alwaysAllows`/`activeAlwaysDirs`/`mergedAlwaysList`）。
@@ -115,4 +119,4 @@ node tmp/smoke/run.mjs            # 端到端 smoke（stub dsh 包 + 真 schemas
 ## 环境
 
 - 开发机是 Windows + PowerShell；DSH Desktop 的 asar 通常在 `%LOCALAPPDATA%\Programs\DeepSeek Harness\resources\app.asar`。
-- Node `^24.22.3 || >=26.13.1`（dsh 0.3 起的门槛，`engines` 已同步）。`@deepseek-ai/*` 由 dsh 宿主提供、构建时一律 external——源码 import 过的宿主包（`@deepseek-ai/cordis`、`dsh-session`、`dsh-session-store`、`dsh-scope`、`dsh-user-approval`、`dsh-client-ui-primitives`、`schemastery`）已钉进 `devDependencies`（版本对齐 **0.3.0-rc.1** 与稳定版 cordis 4.2.0 / schemastery 3.20.0；`dsh-session-store` 只供 `appendPluginRecord` 的类型/本地解析），**仅供 IDE/本地解析与 smoke stub 对照，绝不进产物**；react 仅供 TSX 解析。**第三方运行时库**（`drizzle-orm`、`web-tree-sitter`、`@wuyuchentr/database-migration-tool`，T33/T35/T38 起）声明在 `dependencies`，由 vite **打进 `lib/` 产物**（external 白名单只有 `node:` 与 `@deepseek-ai/*`）；grammar wasm（`@lumis-sh/wasm-*` 的预编译件）以文件形式 vendor 进 `vendor/` 随包分发（`package.json.files` 必须含 `vendor`，否则 pack 丢 wasm、运行时回落词法）——"零第三方运行时依赖"是早期限定、已解除；现实约束是**插件安装走 git 源不跑 install**，任何运行时依赖必须随产物分发（打进 `lib/`，不得留裸 import）。本地跑 `src/host/index.ts` 需要 stub（参考 `tmp/smoke/run.mjs`）。
+- Node `^24.22.3 || >=26.13.1`（dsh 0.3 起的门槛，`engines` 已同步）。`@deepseek-ai/*` 由 dsh 宿主提供、构建时一律 external——源码 import 过的宿主包（`@deepseek-ai/cordis`、`dsh-session`、`dsh-session-store`、`dsh-scope`、`dsh-user-approval`、`dsh-client-ui-primitives`、`schemastery`）已钉进 `devDependencies`（版本对齐 **0.4.0-rc.2** 与稳定版 cordis 4.3.0 / schemastery 3.21.0；`dsh-session-store` 只供 `appendPluginRecord` 的类型/本地解析），并作为 `peerDependencies` 声明同一组宿主契约（dsh-* `>=0.3.0-rc.1 <0.5.0-0`、cordis `>=4.2.0 <5.0.0`、schemastery `>=3.20.0 <4.0.0`）；**devDeps 仅供 IDE/本地解析与 smoke stub 对照，绝不进产物**；react 仅供 TSX 解析。**第三方运行时库**（`drizzle-orm`、`web-tree-sitter`、`@wuyuchentr/database-migration-tool`，T33/T35/T38 起）声明在 `dependencies`，由 vite **打进 `lib/` 产物**（external 白名单只有 `node:` 与 `@deepseek-ai/*`）；grammar wasm（`@lumis-sh/wasm-*` 的预编译件）以文件形式 vendor 进 `vendor/` 随包分发（`package.json.files` 必须含 `vendor`，否则 pack 丢 wasm、运行时回落词法）——"零第三方运行时依赖"是早期限定、已解除；现实约束是**插件安装走 git 源不跑 install**，任何运行时依赖必须随产物分发（打进 `lib/`，不得留裸 import）。本地跑 `src/host/index.ts` 需要 stub（参考 `tmp/smoke/run.mjs`）。
