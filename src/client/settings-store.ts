@@ -79,6 +79,17 @@ export interface LlmGroupRuleView {
     active: boolean;
 }
 
+/** 任务 T57：用户主动删除的组规则（持久屏蔽）展示形状。 */
+export interface LlmGroupRuleTombstoneView {
+    id: string;
+    /** 三段 glob（空串=该维度不限）。 */
+    tool: string;
+    command: string;
+    dir: string;
+    /** 删除时刻（毫秒时间戳）。 */
+    deletedAt: number;
+}
+
 /** 一条「最近询问」记录的展示形状。 */
 export interface RecentAskView {
     dir: string;
@@ -112,6 +123,8 @@ export interface SettingsState {
     learnConfig?: LearnConfigView;
     /** 任务 T45：LLM 整理产出的组规则（可缺席=旧宿主/未加载，UI 不渲染该区块）。 */
     llmGroupRules?: LlmGroupRuleView[];
+    /** 任务 T57：用户主动删除的组规则（可缺席=旧宿主/未加载；入口计数按 0）。 */
+    llmGroupRuleTombstones?: LlmGroupRuleTombstoneView[];
 }
 
 /** settings 的 namespace 视图（wire 形状，宽松读取）。 */
@@ -148,6 +161,22 @@ function normalizeGroupRule(entry: unknown): LlmGroupRuleView | undefined {
         allowCount: count(raw.allowCount),
         denyCount: count(raw.denyCount),
         active: raw.active === true
+    };
+}
+
+/** 任务 T57：wire 边界上归一一条被删除的组规则（宽松读取，畸形条目丢弃）。 */
+function normalizeGroupRuleTombstone(entry: unknown): LlmGroupRuleTombstoneView | undefined {
+    if (entry === null || typeof entry !== "object") return void 0;
+    const raw = entry as {id?: unknown; matcher?: unknown; deletedAt?: unknown};
+    const matcher = (raw.matcher ?? {}) as {tool?: unknown; command?: unknown; dir?: unknown};
+    if (typeof raw.id !== "string") return void 0;
+    const segment = (value: unknown): string => typeof value === "string" ? value : "";
+    return {
+        id: raw.id,
+        tool: segment(matcher.tool),
+        command: segment(matcher.command),
+        dir: segment(matcher.dir),
+        deletedAt: typeof raw.deletedAt === "number" && Number.isFinite(raw.deletedAt) ? raw.deletedAt : 0
     };
 }
 
@@ -229,6 +258,7 @@ const WorkspaceOnlySettingsController = class {
                 if (Number.isSafeInteger(snapshot.dialogTimeoutMs) && (snapshot.dialogTimeoutMs as number) >= 1) state.dialogTimeoutMs = snapshot.dialogTimeoutMs as number;
             });
             await this.refreshLlmGroupRules();
+            await this.refreshGroupRuleTombstones();
         } catch {
             // 没有管理服务的旧宿主保持仅设置页的 UI。
         }
@@ -249,6 +279,25 @@ const WorkspaceOnlySettingsController = class {
             });
         } catch {
             // 旧宿主/服务缺席：保持 undefined，UI 不渲染该区块。
+        }
+    }
+
+    /**
+     * 任务 T57：拉取用户主动删除的组规则（持久屏蔽列表）。
+     *
+     * 与组规则列表一样是诊断/管理信息：旧宿主没有该端点时失败静默，
+     * 入口计数按 0、二级页面显示空态，不把整个设置面打成不可用。
+     */
+    async refreshGroupRuleTombstones(): Promise<void> {
+        try {
+            const result = this.unwrap(await this.call("llmGroupRuleTombstones", {})) as {tombstones?: unknown} | undefined;
+            const raw = Array.isArray(result?.tombstones) ? result.tombstones : [];
+            this.store.update((state) => {
+                state.llmGroupRuleTombstones = raw.map((entry) => normalizeGroupRuleTombstone(entry))
+                    .filter((tombstone): tombstone is LlmGroupRuleTombstoneView => tombstone !== void 0);
+            });
+        } catch {
+            // 旧宿主/服务缺席：保持 undefined，入口计数按 0、二级页显示空态。
         }
     }
 
@@ -420,9 +469,39 @@ const WorkspaceOnlySettingsController = class {
     async removeLlmGroupRule(id: string): Promise<void> {
         try {
             this.unwrap(await this.call("removeLlmGroupRule", {id}));
-            await this.refreshLlmGroupRules();
+            await Promise.all([this.refreshLlmGroupRules(), this.refreshGroupRuleTombstones()]);
         } catch (error) {
             this.fail(error);
+        }
+    }
+
+    /**
+     * 任务 T57：恢复一条被删除的组规则（后端解除屏蔽并按当前真实样本重建）。
+     * 成功时用返回的最新两份列表一次更新；失败时不改列表，由调用方如实提示。
+     */
+    async restoreLlmGroupRule(id: string): Promise<{restored: boolean; rebuilt: boolean}> {
+        try {
+            const result = this.unwrap(await this.call("restoreLlmGroupRule", {id})) as {
+                restored?: unknown;
+                rebuilt?: unknown;
+                rules?: unknown;
+                tombstones?: unknown;
+            } | undefined;
+            const restored = result?.restored === true;
+            const rebuilt = result?.rebuilt === true;
+            if (restored) {
+                const rules = Array.isArray(result?.rules) ? result.rules : [];
+                const tombstones = Array.isArray(result?.tombstones) ? result.tombstones : [];
+                this.store.update((state) => {
+                    state.llmGroupRules = rules.map((entry) => normalizeGroupRule(entry))
+                        .filter((rule): rule is LlmGroupRuleView => rule !== void 0);
+                    state.llmGroupRuleTombstones = tombstones.map((entry) => normalizeGroupRuleTombstone(entry))
+                        .filter((tombstone): tombstone is LlmGroupRuleTombstoneView => tombstone !== void 0);
+                });
+            }
+            return {restored, rebuilt};
+        } catch {
+            return {restored: false, rebuilt: false};
         }
     }
 

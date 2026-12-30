@@ -69,6 +69,8 @@ export const REMOTE_WIRES = Object.freeze({
     llmTidyRuns: Object.freeze(["limit"]),
     llmGroupRules: Object.freeze([]),
     removeLlmGroupRule: Object.freeze(["id"]),
+    llmGroupRuleTombstones: Object.freeze([]),
+    restoreLlmGroupRule: Object.freeze(["id"]),
     secondOpinionEvents: Object.freeze(["limit"])
 } as const);
 
@@ -110,7 +112,7 @@ export interface WorkspaceOnlyHooks {
     searchLearned(query: string, limit: number): unknown;
     /** 模糊搜索审批事件（T36：弹窗即记、不论结果；工具/命令/目录/原因/判决）。 */
     searchApprovals(query: string, limit: number): unknown;
-    /** T39：重置全部学习数据（六表清空、重新开始学习；设置页按钮）。 */
+    /** T39：重置全部学习数据（清空全部学习表；T57 起含已删除组规则的屏蔽表）。 */
     resetLearnData(): unknown;
     /** T39：审批意图策略列表（分层特征键 × 计数 × active），供管理面展示。 */
     learnedPolicies(): unknown;
@@ -124,6 +126,10 @@ export interface WorkspaceOnlyHooks {
     llmGroupRules(): unknown;
     /** T45：删除一条组规则（该组不再提供先验与 deny 传染）。 */
     removeLlmGroupRule(id: string): unknown;
+    /** T57：用户主动删除过的组规则（持久屏蔽列表，按删除时间新→旧）。 */
+    llmGroupRuleTombstones(): unknown;
+    /** T57：恢复一条被删除的组规则（解除屏蔽并按当前真实样本立即重建）。 */
+    restoreLlmGroupRule(id: string): unknown;
     /** T48：二次审批审计（最近 limit 行：提示词原文、模型返回、判定、耗时、异常）。 */
     secondOpinionEvents(limit: number): unknown;
 }
@@ -251,6 +257,14 @@ const WorkspaceOnlyRemoteService = class extends Service {
 
     async removeLlmGroupRule(id: string): Promise<unknown> {
         return this.hooks.removeLlmGroupRule(id);
+    }
+
+    async llmGroupRuleTombstones(): Promise<unknown> {
+        return this.hooks.llmGroupRuleTombstones();
+    }
+
+    async restoreLlmGroupRule(id: string): Promise<unknown> {
+        return this.hooks.restoreLlmGroupRule(id);
     }
 
     /** T48：二次审批审计（每次 agent 调用一行，供开发者定位误判）。 */
