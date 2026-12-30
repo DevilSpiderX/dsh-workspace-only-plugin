@@ -4,9 +4,19 @@
  */
 import {describe, it} from "node:test";
 import assert from "node:assert/strict";
-import {commandNameOf, computeGroupCounts, createLlmTidyService, looksLikeDir, parseTidyOutput, resolveTidyModel} from "../src/host/llm-tidy.ts";
+import {
+    buildTidyPrompt,
+    commandNameOf,
+    computeGroupCounts,
+    conflictsWithSuppressedGroup,
+    createLlmTidyService,
+    looksLikeDir,
+    parseTidyOutput,
+    resolveTidyModel,
+    restoreSuppressedGroup
+} from "../src/host/llm-tidy.ts";
 import {unavailableDb} from "../src/host/learn-db.ts";
-import type {ApprovalEvent, LearnDb, LearnedPolicy, LlmGroupRule} from "../src/host/learn-db.ts";
+import type {ApprovalEvent, LearnDb, LearnedPolicy, LlmGroupRule, LlmGroupRuleTombstone} from "../src/host/learn-db.ts";
 import {SCANNER_RULESET} from "../src/host/scanner.ts";
 
 describe("parseTidyOutput（LLM 输出严格校验：只信三段 glob）", () => {
@@ -156,8 +166,13 @@ describe("looksLikeDir（T45：扫描器误报的模式串不进 prompt）", () 
 });
 
 /** 最小假库：只实现整理流程用到的面（其余沿用不可用 stub 的空实现）。 */
-const fakeDb = (events: readonly ApprovalEvent[], over: Partial<LearnDb> = {}): LearnDb => {
+const fakeDb = (
+    events: readonly ApprovalEvent[],
+    over: Partial<LearnDb> = {},
+    initialTombstones: readonly LlmGroupRuleTombstone[] = []
+): LearnDb => {
     const rules: LlmGroupRule[] = [];
+    const tombstones: LlmGroupRuleTombstone[] = [...initialTombstones];
     return {
         ...unavailableDb(""),
         available: true,
@@ -166,13 +181,29 @@ const fakeDb = (events: readonly ApprovalEvent[], over: Partial<LearnDb> = {}): 
         policies: () => [k1Row()],
         groupRules: () => [...rules],
         writeGroupRule: (rule) => {
-            rules.push(rule);
+            const index = rules.findIndex((item) => item.id === rule.id);
+            if (index < 0) rules.push(rule);
+            else rules[index] = rule;
         },
         removeGroupRule: (id) => {
             const index = rules.findIndex((rule) => rule.id === id);
             if (index < 0) return false;
             rules.splice(index, 1);
             return true;
+        },
+        groupRuleTombstones: () => [...tombstones],
+        suppressGroupRule: (id) => {
+            const index = rules.findIndex((rule) => rule.id === id);
+            if (index < 0) return false;
+            const [removed] = rules.splice(index, 1);
+            tombstones.push({id: `tomb-${id}`, matcher: removed.matcher, deletedAt: 1});
+            return true;
+        },
+        unsuppressGroupRule: (id) => {
+            const index = tombstones.findIndex((tombstone) => tombstone.id === id);
+            if (index < 0) return void 0;
+            const [removed] = tombstones.splice(index, 1);
+            return removed.matcher;
         },
         recordTidyRun: () => {
         },
@@ -272,5 +303,96 @@ describe("createLlmTidyService（T43：库句柄在用时取当前值 + 等就�
         }, {...options, assist: () => false});
         const summary = await service.run();
         assert.equal(summary.status, "skipped");
+    });
+});
+
+describe("T57：用户删除的组规则——屏蔽与恢复", () => {
+    const suppressedMatcher = {tool: "bash", command: "cat", dir: "/etc"};
+    const options = {assist: () => true, model: () => "p::m", reasoningEffort: () => "default"};
+
+    it("conflictsWithSuppressedGroup：相同 matcher 或共享 K1 样本的重组都算冲突", () => {
+        // 相同 matcher：即使当前没有样本也算冲突。
+        assert.equal(conflictsWithSuppressedGroup(suppressedMatcher, [suppressedMatcher], []), true);
+        // 共享一条 K1 样本：新组是被删组目录的窄化 + 命令前缀宽化（同一意图的重组）。
+        const sample = k1Row({dir: "/etc/ssl/private"});
+        const blocked = {tool: "bash", command: "cat", dir: "/etc*"};
+        const regrouped = {tool: "bash", command: "cat*", dir: "/etc/ssl*"};
+        assert.equal(conflictsWithSuppressedGroup(regrouped, [blocked], [sample]), true);
+        // 没有共享样本：不同目录类目不算同一意图。
+        assert.equal(conflictsWithSuppressedGroup({tool: "bash", command: "cat", dir: "/home/*"}, [blocked], [sample]), false);
+        // 非 layer=1 的派生行不参与交集判定。
+        assert.equal(conflictsWithSuppressedGroup(regrouped, [blocked], [{...sample, layer: 2}]), false);
+        // 空屏蔽列表：never conflicts。
+        assert.equal(conflictsWithSuppressedGroup(regrouped, [], [sample]), false);
+    });
+
+    it("buildTidyPrompt：把已删除组列入禁止清单，且最多 50 条", () => {
+        const sample = {tool: "bash", commandName: "cat", dir: "/etc", verdict: "once"};
+        assert.equal(buildTidyPrompt([sample]).system.includes("用户已明确删除下列组规则"), false);
+        const blocked = buildTidyPrompt([sample], [suppressedMatcher]);
+        assert.ok(blocked.system.includes("用户已明确删除下列组规则"));
+        assert.ok(blocked.system.includes("- bash | cat | /etc"));
+        const many = buildTidyPrompt([], Array.from({length: 51}, (_, index) => ({tool: "bash", command: "cat", dir: `/etc/${index}`})));
+        assert.equal(many.system.split("\n").filter((line) => line.startsWith("- ")).length, 50);
+    });
+
+    it("restoreSuppressedGroup：有样本时解除屏蔽并按实算计数重建", () => {
+        const db = fakeDb([], {}, [{id: "tomb-1", matcher: suppressedMatcher, deletedAt: 1}]);
+        assert.deepEqual(restoreSuppressedGroup(db, "tomb-1"), {restored: true, rebuilt: true});
+        assert.equal(db.groupRuleTombstones().length, 0);
+        const rules = db.groupRules();
+        assert.equal(rules.length, 1);
+        assert.deepEqual(rules[0].matcher, suppressedMatcher);
+        assert.equal(rules[0].sampleCount, 5);
+        assert.equal(rules[0].allowCount, 5);
+        assert.equal(rules[0].denyCount, 0);
+    });
+
+    it("restoreSuppressedGroup：无样本只解除屏蔽；不存在 id 不改数据；已有同 matcher 行不重复插入", () => {
+        const noSamples = fakeDb([], {policies: () => []}, [{id: "tomb-1", matcher: suppressedMatcher, deletedAt: 1}]);
+        assert.deepEqual(restoreSuppressedGroup(noSamples, "tomb-1"), {restored: true, rebuilt: false});
+        assert.equal(noSamples.groupRuleTombstones().length, 0);
+        assert.equal(noSamples.groupRules().length, 0);
+
+        const missing = fakeDb([], {}, [{id: "tomb-1", matcher: suppressedMatcher, deletedAt: 1}]);
+        assert.deepEqual(restoreSuppressedGroup(missing, "nope"), {restored: false, rebuilt: false});
+        assert.equal(missing.groupRuleTombstones().length, 1);
+
+        const existing = fakeDb([], {}, [{id: "tomb-1", matcher: suppressedMatcher, deletedAt: 1}]);
+        existing.writeGroupRule({id: "existing", matcher: suppressedMatcher, sampleCount: 1, allowCount: 1, denyCount: 0, active: true, updatedAt: 1});
+        assert.deepEqual(restoreSuppressedGroup(existing, "tomb-1"), {restored: true, rebuilt: true});
+        assert.equal(existing.groupRules().length, 1);
+        assert.equal(existing.groupRules()[0].id, "existing");
+        assert.equal(existing.groupRules()[0].sampleCount, 1);
+    });
+
+    it("整理时命中屏蔽组：不落库、不改写屏蔽记录，detail 报告 suppressed", async () => {
+        const db = fakeDb([sampleEvent("once")], {}, [{id: "tomb-1", matcher: suppressedMatcher, deletedAt: 1}]);
+        const service = createLlmTidyService({
+            db: () => db,
+            askModel: async () => JSON.stringify({groups: [suppressedMatcher]}),
+            resolveDefaultModel: () => ({provider: "p", model: "m"})
+        }, options);
+        const summary = await service.run();
+        assert.equal(summary.status, "failed");
+        assert.equal(summary.appliedCount, 0);
+        assert.match(summary.detail, /suppressed 1 groups/u);
+        assert.equal(db.groupRules().length, 0);
+        assert.equal(db.groupRuleTombstones().length, 1);
+    });
+
+    it("整理时未与屏蔽组重叠的新类目照常落库", async () => {
+        const db = fakeDb([sampleEvent("once")], {}, [
+            {id: "tomb-1", matcher: {tool: "pwsh", command: "x", dir: "D:\\other"}, deletedAt: 1}
+        ]);
+        const service = createLlmTidyService({
+            db: () => db,
+            askModel: async () => JSON.stringify({groups: [suppressedMatcher]}),
+            resolveDefaultModel: () => ({provider: "p", model: "m"})
+        }, options);
+        const summary = await service.run();
+        assert.equal(summary.status, "ok");
+        assert.equal(summary.appliedCount, 1);
+        assert.equal(db.groupRules().length, 1);
     });
 });

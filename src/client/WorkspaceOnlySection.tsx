@@ -7,6 +7,7 @@ import type {TranslateFn} from "./shared.ts";
 import type {SettingsState} from "./settings-store.ts";
 import {parseCatalogGroups} from "./model-catalog.ts";
 import type {CatalogGroupLike, CatalogModelLike} from "./model-catalog.ts";
+import {WorkspaceOnlyDeletedGroups} from "./WorkspaceOnlyDeletedGroups.tsx";
 import css from "./WorkspaceOnlySection.module.css";
 import entryRowCss from "./entryRow.module.css";
 
@@ -27,6 +28,10 @@ export interface SectionProps {
     runLlmTidy: () => Promise<unknown>;
     /** 任务 T45：删除一条 LLM 整理产出的组规则。 */
     removeLlmGroupRule: (id: string) => unknown;
+    /** 任务 T57：恢复一条被删除的组规则（解除屏蔽并按当前真实样本重建）。 */
+    restoreLlmGroupRule: (id: string) => Promise<{restored: boolean; rebuilt: boolean}>;
+    /** 任务 T57：进入已删除组规则二级页面时刷新屏蔽列表。 */
+    refreshGroupRuleTombstones: () => unknown;
     /** 任务 T39：模型目录（0.3.0-rc.1 走 `ctx.get("remote.models")`，旧宿主回落 session），供模型下拉。 */
     modelCatalog: () => Promise<unknown>;
     useWorkspaceOnly: (selector: (snapshot: SettingsState) => SettingsState) => SettingsState;
@@ -105,6 +110,8 @@ export function WorkspaceOnlySection(
         resetLearnData,
         runLlmTidy,
         removeLlmGroupRule,
+        restoreLlmGroupRule,
+        refreshGroupRuleTombstones,
         modelCatalog,
         useWorkspaceOnly,
         t
@@ -121,6 +128,8 @@ export function WorkspaceOnlySection(
     const [resetBusy, setResetBusy] = useState(false);
     const [catalog, setCatalog] = useState<unknown>(null);
     const [catalogFailed, setCatalogFailed] = useState(false);
+    // 任务 T57：设置主页 / 已删除组规则二级页面之间的视图切换（不持久化、不改 URL）。
+    const [view, setView] = useState<"main" | "deleted">("main");
     useEffect(() => {
         load();
     }, [load]);
@@ -194,6 +203,19 @@ export function WorkspaceOnlySection(
         }
     };
     if (state.status === "unavailable") return null;
+    if (view === "deleted") {
+        return (
+            <WorkspaceOnlyDeletedGroups
+                tombstones={state.llmGroupRuleTombstones ?? []}
+                t={t}
+                loadTombstones={refreshGroupRuleTombstones}
+                restoreLlmGroupRule={restoreLlmGroupRule}
+                onBack={() => {
+                    setView("main");
+                }}
+            />
+        );
+    }
     const busy = state.status === "loading" || state.status === "saving";
     const enabled = state.enabled === true;
     const description = state.error ?? t("description");
@@ -231,6 +253,8 @@ export function WorkspaceOnlySection(
     const learn = state.learnConfig ?? {autoApproveFromHistory: true, llmAssist: true, llmModel: "auto", llmReasoningEffort: "default", llmSecondOpinion: false};
     // 任务 T45：LLM 整理产出的组规则（旧宿主无该端点 → 空数组，区块照常显示"暂无"）。
     const groupRules = state.llmGroupRules ?? [];
+    // 任务 T57：已删除组规则的入口计数（旧宿主无该端点 → 0）。
+    const tombstoneCount = (state.llmGroupRuleTombstones ?? []).length;
     const catalogGroups = parseCatalogGroups(catalog);
     const selectedModel = ((): CatalogModelLike | undefined => {
         if (learn.llmModel === "auto") return void 0;
@@ -550,7 +574,19 @@ export function WorkspaceOnlySection(
                         </button>
                     </div>
                     <div className={entryRowCss.list}>
-                        <div className={css.title}>{t("learn.groups")}</div>
+                        <div className={entryRowCss.item}>
+                            <div className={css.title}>{t("learn.groups")}</div>
+                            <span className={entryRowCss.grow} />
+                            <button
+                                type="button"
+                                className={entryRowCss.mini}
+                                onClick={() => {
+                                    setView("deleted");
+                                }}
+                            >
+                                {t("learn.deletedEntry", {count: tombstoneCount})}
+                            </button>
+                        </div>
                         <div className={css.desc}>{t("learn.groupsDesc")}</div>
                         {groupRules.length === 0 ? (
                             <div className={entryRowCss.item}>{t("learn.groupsEmpty")}</div>

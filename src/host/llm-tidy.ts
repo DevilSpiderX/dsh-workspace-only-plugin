@@ -107,6 +107,19 @@ const TIDY_READY_WAIT_MS = 10_000;
 /** 校验上限：组数与各段 glob 长度（LLM 输出是不可信输入）。 */
 const TIDY_MAX_GROUPS = 50;
 const TIDY_MAX_PATTERN = 256;
+/** prompt 里最多列出的已删除组条数（T57；过滤侧读全量，不受此限）。 */
+const TIDY_SUPPRESSED_PROMPT_LIMIT = 50;
+
+/** 两段 matcher 是否完全一致（三段逐字段比较，不依赖 JSON 键序）。 */
+function sameGroupMatcher(a: GroupMatcher, b: GroupMatcher): boolean {
+    return a.tool === b.tool && a.command === b.command && a.dir === b.dir;
+}
+
+/** prompt 里的单行 matcher：旧数据可能带控制字符/超长，格式化前收窄。 */
+function matcherPromptLine(matcher: GroupMatcher): string {
+    const segment = (value: string): string => value.replace(/[\u0000-\u001F\u007F]+/gu, " ").trim().slice(0, TIDY_MAX_PATTERN);
+    return `${segment(matcher.tool)} | ${segment(matcher.command)} | ${segment(matcher.dir)}`;
+}
 
 /** glob 段合法性：只允许可见字符与 `*`/`?` 通配（防控制字符/换行注入）。 */
 function isSafePattern(value: string): boolean {
@@ -255,9 +268,13 @@ export function looksLikeDir(value: string): boolean {
     return false;
 }
 
-/** 构建整理 prompt（system + user 两段；样本只含四类标签值）。 */
-export function buildTidyPrompt(samples: readonly TidySample[]): {system: string; user: string} {
-    const system = [
+/**
+ * 构建整理 prompt（system + user 两段；样本只含四类标签值）。
+ * `suppressed`（T57）是被用户主动删除的组，作为禁止列表附在 system 末尾，
+ * 减少模型再次产出这些组的概率；服务端的过滤不依赖这段提示。
+ */
+export function buildTidyPrompt(samples: readonly TidySample[], suppressed: readonly GroupMatcher[] = []): {system: string; user: string} {
+    const systemLines = [
         "你是学习数据整理器。下面是文件访问审批的样本（工具|命令名|目录|判决）。",
         "请把'语义上属于同一类访问意图'的样本归并成分组规则，供统计聚合。",
         "每组给出 glob 匹配条件：* 匹配任意串、? 匹配单字符；`-` 表示该维度没有值。",
@@ -269,7 +286,14 @@ export function buildTidyPrompt(samples: readonly TidySample[]): {system: string
         "5. 一个组不要跨工具、不要跨互不相关的目录。",
         "只输出 JSON，不要解释。格式：{\"groups\":[{\"tool\":\"...\",\"command\":\"...\",\"dir\":\"...\",\"note\":\"...\"}]}",
         "不要输出任何计数字段；数字一律不要。"
-    ].join("\n");
+    ];
+    if (suppressed.length > 0) {
+        systemLines.push("用户已明确删除下列组规则，禁止再次输出相同或覆盖同一类样本的组（服务端也会丢弃这些组）：");
+        for (const matcher of suppressed.slice(0, TIDY_SUPPRESSED_PROMPT_LIMIT)) {
+            systemLines.push(`- ${matcherPromptLine(matcher)}`);
+        }
+    }
+    const system = systemLines.join("\n");
     const lines = samples.map((s) => `${s.tool}|${s.commandName === "" ? "-" : s.commandName}|${s.dir}|${s.verdict}`);
     const user = `样本（共 ${samples.length} 条）：\n${lines.join("\n")}`;
     return {system, user};
@@ -295,6 +319,76 @@ export function computeGroupCounts(matcher: GroupMatcher, policies: readonly Lea
         denyCount += row.denyCount;
     }
     return {sampleCount, allowCount, denyCount};
+}
+
+/**
+ * 模型输出的组是否与用户已删除的组冲突（T57）：
+ * - 与任一被屏蔽 matcher **完全相同** → 冲突；
+ * - 或存在一条 K1 真实样本行，**同时被**新 matcher 与某个被屏蔽 matcher 命中
+ *   → 冲突（改写/宽化/窄化后被归为同一类意图，同样不再喂先验）。
+ *
+ * 交集按真实 K1 样本判定，不对两段 glob 做语法求交：组规则本来就只对真实
+ * 样本提供先验，没有共享样本的新类目不算同一意图。命中只减少先验，方向更保守。
+ */
+export function conflictsWithSuppressedGroup(
+    matcher: GroupMatcher,
+    suppressed: readonly GroupMatcher[],
+    policies: readonly LearnedPolicy[]
+): boolean {
+    if (suppressed.length === 0) return false;
+    if (suppressed.some((blocked) => sameGroupMatcher(blocked, matcher))) return true;
+    for (const policy of policies) {
+        if (policy.layer !== 1) continue;
+        const input = {tool: policy.tool, commandName: policy.commandName, dir: policy.dir};
+        if (!suppressed.some((blocked) => matchesGroupRule(blocked, input))) continue;
+        if (matchesGroupRule(matcher, input)) return true;
+    }
+    return false;
+}
+
+/** `restoreSuppressedGroup` 的结果（Remote 返回给界面如实提示）。 */
+export interface RestoreSuppressedGroupResult {
+    /** 屏蔽记录是否存在并被解除。 */
+    readonly restored: boolean;
+    /** 解除后当前是否已有可用的同 matcher 组规则（可立即参与 L2）。 */
+    readonly rebuilt: boolean;
+}
+
+/**
+ * 恢复一条被用户删除的组规则（T57）：解除屏蔽，并按**当前真实 K1 样本**
+ * 立即重建组规则行（计数实算，不沿用删除前的数字）。
+ *
+ * - 找不到屏蔽记录 → `{restored: false, rebuilt: false}`，不改任何数据；
+ * - 已有同 matcher 的现存行 → 保留现有行，`rebuilt: true`（恢复后组已可用）；
+ * - 当前没有匹配样本（`sampleCount === 0`）→ 只解除屏蔽，`rebuilt: false`，
+ *   下次整理若再产出可自然重建；
+ * - 只碰 `LearnDb`；`LearnService` 的组缓存刷新由调用方 `reload()` 负责。
+ */
+export function restoreSuppressedGroup(db: LearnDb, tombstoneId: string): RestoreSuppressedGroupResult {
+    const matcher = db.unsuppressGroupRule(tombstoneId);
+    if (matcher === void 0) return {restored: false, rebuilt: false};
+    try {
+        if (db.groupRules().some((rule) => sameGroupMatcher(rule.matcher, matcher))) {
+            return {restored: true, rebuilt: true};
+        }
+        const counts = computeGroupCounts(matcher, db.policies());
+        if (counts.sampleCount === 0) return {restored: true, rebuilt: false};
+        db.writeGroupRule({
+            id: uuidv7(),
+            matcher,
+            sampleCount: counts.sampleCount,
+            allowCount: counts.allowCount,
+            denyCount: counts.denyCount,
+            active: true,
+            updatedAt: Date.now()
+        });
+        // `writeGroupRule` 内部吞掉写失败：回读确认，绝不谎报已重建。
+        const rebuilt = db.groupRules().some((rule) => sameGroupMatcher(rule.matcher, matcher));
+        return {restored: true, rebuilt};
+    } catch {
+        // 屏蔽已解除；重建失败时下次整理仍可重新生成。
+        return {restored: true, rebuilt: false};
+    }
 }
 
 /** 模型字符串解析：`"auto"` 交给 {@link TidyDeps.resolveDefaultModel}。 */
@@ -417,7 +511,9 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                     lastRunAt = Date.now();
                     return {status: "ok", model: modelLabel, appliedCount: 0, detail: "no samples"};
                 }
-                const prompt = buildTidyPrompt(samples);
+                // T57：用户主动删除过的组（全量参与过滤；prompt 只列最近一批）。
+                const suppressedMatchers = opened.db.groupRuleTombstones().map((tombstone) => tombstone.matcher);
+                const prompt = buildTidyPrompt(samples, suppressedMatchers);
                 const promptDigest = createHash("sha256").update(`${prompt.system}\n${prompt.user}`).digest("hex").slice(0, 32);
                 const controller = new AbortController();
                 const timer = setTimeout(() => controller.abort(), TIDY_CALL_TIMEOUT_MS);
@@ -438,6 +534,7 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                 const policies = opened.db.policies();
                 let applied = 0;
                 let zeroSample = 0;
+                let suppressedGroups = 0;
                 const kept = new Set<string>();
                 const at = Date.now();
                 for (const matcher of parsed.matchers) {
@@ -446,6 +543,11 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                     // 不相干的调用上（T45 前的现网 19 组里 12 组如此），一律不落库。
                     if (counts.sampleCount === 0) {
                         zeroSample += 1;
+                        continue;
+                    }
+                    // T57：用户删除过的组（或其样本重叠的重组）不再落库，也不加入 kept。
+                    if (conflictsWithSuppressedGroup(matcher, suppressedMatchers, policies)) {
+                        suppressedGroups += 1;
                         continue;
                     }
                     const prior = existing.get(JSON.stringify(matcher));
@@ -464,9 +566,13 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                     applied += 1;
                 }
                 const dropped = parsed.dropped + zeroSample;
+                const notes: string[] = [];
+                if (dropped > 0 || droppedSamples > 0) notes.push(`dropped ${dropped} groups / ${droppedSamples} samples`);
+                if (suppressedGroups > 0) notes.push(`suppressed ${suppressedGroups} groups`);
+                const note = notes.join("; ");
                 if (applied === 0) {
                     audit(opened.db, modelLabel, promptDigest, output, "failed", 0);
-                    return {status: "failed", model: modelLabel, appliedCount: 0, detail: droppedSamples === 0 ? "no valid group" : `no valid group (dropped ${droppedSamples} samples)`};
+                    return {status: "failed", model: modelLabel, appliedCount: 0, detail: note === "" ? "no valid group" : `no valid group (${note})`};
                 }
                 // 本轮没再产出的旧组=僵尸规则：留着只会给不成立的意图供先验，清掉。
                 for (const rule of existing.values()) {
@@ -476,7 +582,6 @@ export function createLlmTidyService(deps: TidyDeps, options: TidyOptions): LlmT
                 lastRunAt = at;
                 deps.onApplied?.();
                 audit(opened.db, modelLabel, promptDigest, output, "ok", applied);
-                const note = dropped === 0 && droppedSamples === 0 ? "" : `dropped ${dropped} groups / ${droppedSamples} samples`;
                 return {status: "ok", model: modelLabel, appliedCount: applied, detail: note};
             } catch (error) {
                 const detail = error instanceof Error ? error.message : String(error);

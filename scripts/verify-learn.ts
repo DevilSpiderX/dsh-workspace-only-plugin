@@ -13,7 +13,7 @@ import {fileURLToPath} from "node:url";
 import {Migrator} from "@wuyuchentr/database-migration-tool";
 import {createLearnService, decidesExemption, shapeSignature, verdictClass} from "../src/host/learn.ts";
 import type {LearnHitInput} from "../src/host/learn.ts";
-import {createLlmTidyService} from "../src/host/llm-tidy.ts";
+import {createLlmTidyService, restoreSuppressedGroup} from "../src/host/llm-tidy.ts";
 import {UUIDV7_PATTERN} from "../src/host/uuid.ts";
 import {SCANNER_RULESET} from "../src/host/scanner.ts";
 
@@ -171,7 +171,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     await migrator.connect();
     const status = await migrator.status();
     await migrator.disconnect();
-    check("migration history recorded in _migrations", status.length === 8 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion" && status[6].executed === true && status[6].name === "0007_reset_derived_learning" && status[7].executed === true && status[7].name === "0008_reset_derived_learning", JSON.stringify(status));
+    check("migration history recorded in _migrations", status.length === 9 && status[0].executed === true && status[0].name === "0001_init" && status[1].executed === true && status[1].name === "0002_add_command_name" && status[2].executed === true && status[2].name === "0003_learn_policies" && status[3].executed === true && status[3].name === "0004_tidy_command_name" && status[4].executed === true && status[4].name === "0005_approval_diagnostics" && status[5].executed === true && status[5].name === "0006_second_opinion" && status[6].executed === true && status[6].name === "0007_reset_derived_learning" && status[7].executed === true && status[7].name === "0008_reset_derived_learning" && status[8].executed === true && status[8].name === "0009_group_rule_tombstones", JSON.stringify(status));
 }
 
 // --- T53：0007 清空旧规则集派生学习，但审计事件保留 ---
@@ -186,7 +186,8 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     service.close();
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    await migrator.down({step: 2});
+    // 0009 是最新一条：回滚 3 步才能把 0007 也撤下，再 up 重放 0007（T57 起）。
+    await migrator.down({step: 3});
     await migrator.up();
     await migrator.disconnect();
     const reopened = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
@@ -208,7 +209,8 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     service.close();
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    await migrator.down({step: 1});
+    // 0009 是最新一条：回滚 2 步才能把 0008 也撤下，再 up 重放 0008（T57 起）。
+    await migrator.down({step: 2});
     await migrator.up();
     await migrator.disconnect();
     const reopened = createLearnService(dbPath, {enabled: () => true, threshold: () => 3, retentionDays: () => 90, autoApprove: () => true, autoApproveThreshold: () => 0.95, autoApproveMinSamples: () => 5});
@@ -237,8 +239,8 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     check("0005 adds all 12 diagnostic columns (T47)", DIAG.every((name) => after.includes(name)), JSON.stringify(after));
     const migrator = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator.connect();
-    // 先回滚 0008/0007（no-op）与 T48 的 0006（二次审批审计表），再回滚 0005 的诊断列。
-    const rolledT48 = await migrator.down({step: 3});
+    // 先回滚 0009（T57 屏蔽表）、0008/0007（no-op）与 T48 的 0006（二次审批审计表），再回滚 0005 的诊断列。
+    const rolledT48 = await migrator.down({step: 4});
     await migrator.disconnect();
     const tableCount = (): number => {
         const db = new DatabaseSync(dbPath, {readOnly: true});
@@ -249,7 +251,7 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
             db.close();
         }
     };
-    check("0008/0007/0006 down drops the second-opinion audit table (T48/T53/T54)", rolledT48 === 3 && tableCount() === 0, `${rolledT48}/${tableCount()}`);
+    check("0009/0008/0007/0006 down drops the second-opinion audit table (T48/T53/T54/T57)", rolledT48 === 4 && tableCount() === 0, `${rolledT48}/${tableCount()}`);
     const migrator5 = new Migrator({driver: "sqlite", database: dbPath, directory: fileURLToPath(new URL("../migrations", import.meta.url)), table: "_migrations"});
     await migrator5.connect();
     const rolled = await migrator5.down({step: 1});
@@ -555,6 +557,170 @@ const hit = (over: Partial<LearnHitInput> = {}): LearnHitInput => ({
     // 两种 LLM 功能都必须读同一字段（整理 + 二次复核）。
     const sectionHasTwoReaders = (indexSource.match(/readVolatile\(config\.llmModel\)/gu) ?? []).length >= 2;
     check("整理与二次复核读同一份插件用模型（T49）", sectionHasTwoReaders);
+}
+
+// --- T57：用户删除的组规则=持久屏蔽；整理不再生成；可单条恢复；重置清空 ---
+{
+    const dbPath = join(dir, "learn-t57.sqlite3");
+    const makeLearn = () => createLearnService(dbPath, {
+        enabled: () => true,
+        threshold: () => 3,
+        retentionDays: () => 90,
+        autoApprove: () => true,
+        autoApproveThreshold: () => 0.95,
+        autoApproveMinSamples: () => 5
+    });
+    const approvalFor = (dir: string) => ({
+        at: Date.now(),
+        tool: "pwsh",
+        command: `Get-ChildItem ${dir}`,
+        commandName: "get-childitem",
+        dir,
+        reason: "outside",
+        targets: "[]",
+        sensitive: false,
+        verdict: "once",
+        channel: "panel",
+        ms: 10,
+        sessionId: "s1",
+        envSnapshot: JSON.stringify({ruleset: SCANNER_RULESET})
+    });
+    const learn = makeLearn();
+    await learn.ready;
+    const dirA = "D:\\projA";
+    const dirB = "D:\\projB";
+    learn.db.recordApproval(approvalFor(dirA));
+    learn.db.recordApproval(approvalFor(dirB));
+    for (let i = 0; i < 5; i += 1) {
+        learn.recordPolicy({tool: "pwsh", commandName: "get-childitem", dir: dirA}, "once");
+        learn.recordPolicy({tool: "pwsh", commandName: "get-childitem", dir: dirB}, "once");
+    }
+    const groupA = {tool: "pwsh", command: "get-childitem", dir: dirA};
+    const groupB = {tool: "pwsh", command: "get-childitem", dir: dirB};
+    let groups: Array<{tool: string; command: string; dir: string}> = [groupA, groupB];
+    const ask = async (): Promise<string> => JSON.stringify({groups});
+    const tidyOptions = {assist: () => true, model: () => "p::m", reasoningEffort: () => "default"};
+    const tidy = createLlmTidyService({
+        db: () => learn.db,
+        ready: learn.ready,
+        askModel: ask,
+        resolveDefaultModel: () => ({provider: "p", model: "m"})
+    }, tidyOptions);
+    const first = await tidy.run();
+    check("T57 first tidy writes both groups", first.status === "ok" && first.appliedCount === 2 && learn.db.groupRules().length === 2, JSON.stringify(first));
+    const ruleA = learn.db.groupRules().find((rule) => rule.matcher.dir === dirA);
+    check("T57 group A exists before delete", ruleA !== undefined);
+    const removedA = ruleA === undefined ? false : learn.db.suppressGroupRule(ruleA.id);
+    learn.reload();
+    check("T57 user delete removes A and keeps a tombstone",
+        removedA && learn.db.groupRules().every((rule) => rule.matcher.dir !== dirA) && learn.db.groupRuleTombstones().some((tombstone) => tombstone.matcher.dir === dirA),
+        JSON.stringify(learn.db.groupRuleTombstones()));
+    check("T57 deleting a missing id returns false", learn.db.suppressGroupRule("no-such-id") === false);
+    const second = await tidy.run();
+    check("T57 next tidy suppresses A and keeps B",
+        second.status === "ok" && second.appliedCount === 1 && learn.db.groupRules().length === 1 && learn.db.groupRules()[0].matcher.dir === dirB && second.detail.includes("suppressed 1 groups"),
+        JSON.stringify({second, rules: learn.db.groupRules()}));
+    // 模型把被删组改写成更大的匹配范围（命令前缀 + 目录前缀）：与 A 的 K1 样本重叠 → 同样抑制。
+    groups = [{tool: "pwsh", command: "get-*", dir: "D:\\proj*"}];
+    const regrouped = await tidy.run();
+    check("T57 overlapping rewritten group is suppressed",
+        regrouped.appliedCount === 0 && regrouped.detail.includes("suppressed 1 groups") && learn.db.groupRules().every((rule) => rule.matcher.dir !== "D:\\proj*"),
+        JSON.stringify({regrouped, rules: learn.db.groupRules()}));
+    learn.close();
+    // 模拟进程重启：同一数据库路径重新打开，屏蔽记录仍在。
+    const reopened = makeLearn();
+    await reopened.ready;
+    groups = [groupA];
+    const tidyAfterRestart = createLlmTidyService({
+        db: () => reopened.db,
+        ready: reopened.ready,
+        askModel: ask,
+        resolveDefaultModel: () => ({provider: "p", model: "m"})
+    }, tidyOptions);
+    const third = await tidyAfterRestart.run();
+    check("T57 tombstone survives restart",
+        third.appliedCount === 0 && third.detail.includes("suppressed 1 groups") && reopened.db.groupRules().every((rule) => rule.matcher.dir !== dirA) && reopened.db.groupRuleTombstones().length === 1,
+        JSON.stringify({third, tombstones: reopened.db.groupRuleTombstones()}));
+    const tombstoneA = reopened.db.groupRuleTombstones()[0];
+    const restored = tombstoneA === undefined ? {restored: false, rebuilt: false} : restoreSuppressedGroup(reopened.db, tombstoneA.id);
+    reopened.reload();
+    const ruleAAfter = reopened.db.groupRules().find((rule) => rule.matcher.dir === dirA);
+    check("T57 restore rebuilds A from real samples and clears its tombstone",
+        restored.restored && restored.rebuilt && reopened.db.groupRuleTombstones().length === 0 && ruleAAfter !== undefined && ruleAAfter.sampleCount === 5 && ruleAAfter.allowCount === 5,
+        JSON.stringify({restored, rules: reopened.db.groupRules()}));
+    groups = [groupA, groupB];
+    const afterRestore = await tidyAfterRestart.run();
+    check("T57 A can be generated again after restore", afterRestore.status === "ok" && afterRestore.appliedCount === 2 && reopened.db.groupRules().length === 2, JSON.stringify(afterRestore));
+    const reset = await reopened.resetLearnData();
+    check("T57 reset clears tombstones and group rules", reset && reopened.db.groupRuleTombstones().length === 0 && reopened.db.groupRules().length === 0);
+    // 重置清空了全部学习数据（含样本）：重新积累 A 的真实表态后，A 才能再次被整理产出。
+    reopened.db.recordApproval(approvalFor(dirA));
+    for (let i = 0; i < 5; i += 1) {
+        reopened.recordPolicy({tool: "pwsh", commandName: "get-childitem", dir: dirA}, "once");
+    }
+    groups = [groupA];
+    const afterReset = await tidyAfterRestart.run();
+    check("T57 A can be generated again after reset", afterReset.status === "ok" && afterReset.appliedCount === 1 && reopened.db.groupRules().length === 1, JSON.stringify(afterReset));
+    reopened.close();
+}
+
+// --- T57-2：删除/恢复必须同步影响当前进程的 L2 组先验缓存（reload） ---
+{
+    const cacheLearn = createLearnService(join(dir, "learn-t57-cache.sqlite3"), {
+        enabled: () => true,
+        threshold: () => 3,
+        retentionDays: () => 90,
+        autoApprove: () => true,
+        autoApproveThreshold: () => 0.8,
+        autoApproveMinSamples: () => 5
+    });
+    await cacheLearn.ready;
+    const variant = {tool: "pwsh", commandName: "get-childitem", dir: "D:\\cacheA"};
+    cacheLearn.recordPolicy(variant, "once");
+    for (let i = 0; i < 5; i += 1) cacheLearn.recordPolicy({tool: "pwsh", commandName: "get-childitem", dir: "D:\\cacheB"}, "once");
+    check("T57-2 no group prior: lone variant below sample gate", cacheLearn.shouldAutoApprove(variant) === false);
+    cacheLearn.db.writeGroupRule({
+        id: "cache-group",
+        matcher: {tool: "pwsh", command: "get-childitem", dir: "D:\\cache*"},
+        sampleCount: 6,
+        allowCount: 6,
+        denyCount: 0,
+        active: true,
+        updatedAt: Date.now()
+    });
+    cacheLearn.reload();
+    check("T57-2 group prior enables auto-approve for the variant", cacheLearn.shouldAutoApprove(variant) === true);
+    const deleted = cacheLearn.db.suppressGroupRule("cache-group");
+    cacheLearn.reload();
+    const tomb = cacheLearn.db.groupRuleTombstones()[0];
+    check("T57-2 deleting the group (and reloading) removes its prior from L2 cache",
+        deleted && tomb !== undefined && cacheLearn.shouldAutoApprove(variant) === false,
+        JSON.stringify({tomb, rules: cacheLearn.db.groupRules()}));
+    const restored = tomb === undefined ? {restored: false, rebuilt: false} : restoreSuppressedGroup(cacheLearn.db, tomb.id);
+    cacheLearn.reload();
+    check("T57-2 restoring rebuilds real counts and L2 uses the prior again",
+        restored.restored && restored.rebuilt && cacheLearn.shouldAutoApprove(variant) === true && cacheLearn.db.groupRules().length === 1 && cacheLearn.db.groupRules()[0].sampleCount === 6,
+        JSON.stringify({restored, rules: cacheLearn.db.groupRules()}));
+    cacheLearn.close();
+}
+
+// --- T57 装配看守：用户删除走 suppressGroupRule + reload；僵尸清理不写屏蔽 ---
+{
+    const indexSource = readFileSync(fileURLToPath(new URL("../src/host/index.ts", import.meta.url)), "utf8");
+    const removeAt = indexSource.indexOf("removeLlmGroupRule: (id) => {");
+    const removeEnd = indexSource.indexOf("llmGroupRuleTombstones:", removeAt);
+    const removeBlock = removeAt >= 0 && removeEnd > removeAt ? indexSource.slice(removeAt, removeEnd) : "";
+    check("T57 index.ts removeLlmGroupRule 写屏蔽并 reload", /suppressGroupRule\(/.test(removeBlock) && /learnService\.reload\(\)/.test(removeBlock), removeBlock.slice(0, 200));
+    check("T57 index.ts 删除分支不再调用纯删除 removeGroupRule", /db\.removeGroupRule\(/.test(removeBlock) === false);
+    const restoreAt = indexSource.indexOf("restoreLlmGroupRule: (id) => {");
+    const restoreEnd = indexSource.indexOf("secondOpinionEvents:", restoreAt);
+    const restoreBlock = restoreAt >= 0 && restoreEnd > restoreAt ? indexSource.slice(restoreAt, restoreEnd) : "";
+    check("T57 index.ts restoreLlmGroupRule 接 restoreSuppressedGroup 并 reload", /restoreSuppressedGroup\(/.test(restoreBlock) && /learnService\.reload\(\)/.test(restoreBlock), restoreBlock.slice(0, 200));
+    const tidySource = readFileSync(fileURLToPath(new URL("../src/host/llm-tidy.ts", import.meta.url)), "utf8");
+    const zombieAt = tidySource.indexOf("本轮没再产出的旧组");
+    const zombieEnd = tidySource.indexOf("lastRunAt = at;", zombieAt);
+    const zombieBlock = zombieAt >= 0 && zombieEnd > zombieAt ? tidySource.slice(zombieAt, zombieEnd) : "";
+    check("T57 llm-tidy 僵尸清理只用 removeGroupRule（不写屏蔽）", /removeGroupRule\(rule\.id\)/.test(zombieBlock) && !/suppressGroupRule/.test(zombieBlock), zombieBlock.slice(0, 160));
 }
 
 console.log(`${pass}/${total} passed`);
