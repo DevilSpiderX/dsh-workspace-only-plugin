@@ -71,10 +71,21 @@ export const zh = {
     "learn.resetFailed": "重置失败：学习库不可用",
     "learn.privacy": "整理时会把审批事件中的工具名、命令名与目录发送到「插件用模型」；除此之外的内容不会发出。",
     "learn.groups": "整理产物（组规则）",
-    "learn.groupsDesc": "大模型归纳出的分组匹配规则，用来给相同意图的历史审批提供先验。只有目录具体、且能对上真实样本的组才会生效；看到可疑的组可以直接删掉。",
+    "learn.groupsDesc": "大模型归纳出的分组匹配规则，用来给相同意图的历史审批提供先验。只有目录具体、且能对上真实样本的组才会生效；看到可疑的组可以直接删掉——删掉的组会记住，不会再被整理生成，可在「已删除的组规则」页面恢复。",
     "learn.groupsEmpty": "暂无组规则",
     "learn.groupRemove": "删除",
-    "learn.groupSummary": "样本 {sample} · 放行 {allow} · 拒绝 {deny}"
+    "learn.groupSummary": "样本 {sample} · 放行 {allow} · 拒绝 {deny}",
+    "learn.deletedEntry": "已删除的组规则（{count}）",
+    "learn.deletedTitle": "已删除的组规则",
+    "learn.deletedBack": "‹ 返回设置",
+    "learn.deletedDesc": "被删除的组规则会保留在这里，整理时不会再生成相同或同一类样本的组。恢复后，会按当前真实样本重新计算计数并立即生效。",
+    "learn.deletedEmpty": "暂无已删除的组规则",
+    "learn.groupRestore": "恢复",
+    "learn.groupRestoring": "恢复中…",
+    "learn.groupDeletedAt": "删除于 {at}",
+    "learn.groupRestored": "已恢复：组规则立即生效",
+    "learn.groupRestoredNoSamples": "已解除屏蔽，但组规则未立即重建（可能当前没有匹配样本）；下次整理若再产出时会重新生成",
+    "learn.groupRestoreFailed": "恢复失败：屏蔽记录不存在或学习库不可用"
 };
 
 /** 文案字典形状（zh 为键集真源；en 漏键/多键在编译期报错）。 */
@@ -153,8 +164,19 @@ export const en: WorkspaceOnlyDictionary = {
     "learn.resetFailed": "Reset failed: the learning database is unavailable",
     "learn.privacy": "Tidying sends the tool name, command name and directory of approval events to the “Plugin model”; nothing else leaves your machine.",
     "learn.groups": "Tidy output (group rules)",
-    "learn.groupsDesc": "Group matching rules the model derived, used to give prior evidence to similar past approvals. Only groups with a concrete directory that matches real samples take effect; delete anything suspicious.",
+    "learn.groupsDesc": "Group matching rules the model derived, used to give prior evidence to similar past approvals. Only groups with a concrete directory that matches real samples take effect; delete anything suspicious. Deleted groups are remembered and will not be generated again by tidy; restore them on the “Deleted group rules” page.",
     "learn.groupsEmpty": "No group rules yet",
     "learn.groupRemove": "Delete",
-    "learn.groupSummary": "samples {sample} · allowed {allow} · denied {deny}"
+    "learn.groupSummary": "samples {sample} · allowed {allow} · denied {deny}",
+    "learn.deletedEntry": "Deleted group rules ({count})",
+    "learn.deletedTitle": "Deleted group rules",
+    "learn.deletedBack": "‹ Back to settings",
+    "learn.deletedDesc": "Deleted group rules are kept here and will not be generated again by tidy for the same matcher or groups sharing the same samples. Restoring one recalculates its counts from current real samples and takes effect immediately.",
+    "learn.deletedEmpty": "No deleted group rules",
+    "learn.groupRestore": "Restore",
+    "learn.groupRestoring": "Restoring…",
+    "learn.groupDeletedAt": "Deleted {at}",
+    "learn.groupRestored": "Restored: the group rule is active again",
+    "learn.groupRestoredNoSamples": "Unblocked, but the group rule was not rebuilt immediately (there may be no matching samples right now); a future tidy may regenerate it",
+    "learn.groupRestoreFailed": "Restore failed: the blocked record is missing or the learning database is unavailable"
 };

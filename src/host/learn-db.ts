@@ -177,6 +177,17 @@ export interface LlmGroupRule {
     readonly updatedAt: number;
 }
 
+/**
+ * 用户主动删除的组规则（T57）：按 matcher 唯一记录，整理侧据此不再生成
+ * 相同或共享真实 K1 样本的组。系统自动清理的僵尸组不写本表；只有「恢复」
+ * 单条或「重置学习数据」会清除它。
+ */
+export interface LlmGroupRuleTombstone {
+    readonly id: string;
+    readonly matcher: GroupMatcher;
+    readonly deletedAt: number;
+}
+
 /** LLM 整理运行审计行（T39）：每次整理一行，成败与产物俱全。 */
 export interface LlmTidyRun {
     readonly id: string;
@@ -333,6 +344,13 @@ const llmGroupRules = sqliteTable("llm_group_rules", {
     updatedAt: integer("updated_at").notNull()
 });
 
+/** 用户删除组规则的屏蔽表（T57，Drizzle schema；matcher 文本唯一）。 */
+const llmGroupRuleTombstones = sqliteTable("llm_group_rule_tombstones", {
+    id: text("id").primaryKey(),
+    matcher: text("matcher").notNull().unique(),
+    deletedAt: integer("deleted_at").notNull()
+});
+
 /** LLM 整理审计表（T39，Drizzle schema）。 */
 const llmTidyRuns = sqliteTable("llm_tidy_runs", {
     id: text("id").primaryKey(),
@@ -397,7 +415,20 @@ export interface LearnDb {
     /** LLM 归并组规则（T39）：全部行（matcher JSON 损坏的行跳过）。 */
     groupRules(): LlmGroupRule[];
     writeGroupRule(rule: LlmGroupRule): void;
+    /** 纯删除（系统僵尸清理用；**不**写屏蔽记录，将来仍可被重新归纳）。 */
     removeGroupRule(id: string): boolean;
+    /** 用户主动删除过的组规则（T57）：按删除时间新→旧，matcher 损坏的行跳过。 */
+    groupRuleTombstones(): LlmGroupRuleTombstone[];
+    /**
+     * 用户主动删除（T57）：同一事务内写入屏蔽记录并删除规则行。
+     * 查不到或任一步失败都返回 false（事务回滚，不产生半状态）。
+     */
+    suppressGroupRule(id: string): boolean;
+    /**
+     * 恢复一条被屏蔽的组规则（T57）：删除屏蔽记录并返回它的 matcher；
+     * 不存在返回 undefined（调用方据此立即按真实样本重建组规则）。
+     */
+    unsuppressGroupRule(id: string): GroupMatcher | undefined;
     /** LLM 整理审计（T39）：追加一行。 */
     recordTidyRun(run: Omit<LlmTidyRun, "id">): void;
     /** LLM 整理审计：最近 `limit` 行（新→旧）。 */
@@ -406,7 +437,7 @@ export interface LearnDb {
     recordSecondOpinion(event: Omit<SecondOpinionEvent, "id">): void;
     /** 二次审批审计：最近 `limit` 行（新→旧，供开发者定位误判）。 */
     secondOpinionEvents(limit: number): SecondOpinionEvent[];
-    /** 重置全部学习数据（T39 设置页按钮）：清空六张学习表。 */
+    /** 重置全部学习数据（T39 设置页按钮）：清空全部学习表（含 T57 屏蔽记录）。 */
     resetAll(): void;
     /** 事件保留期压实（`at` 早于 `olderThanMs` 的行删除）。 */
     prune(olderThanMs: number): void;
@@ -436,6 +467,9 @@ export function unavailableDb(detail: string): LearnDb {
         writeGroupRule: () => {
         },
         removeGroupRule: () => false,
+        groupRuleTombstones: () => [],
+        suppressGroupRule: () => false,
+        unsuppressGroupRule: () => void 0,
         recordTidyRun: () => {
         },
         tidyRuns: () => [],
@@ -790,6 +824,54 @@ export async function openLearnDb(path: string): Promise<LearnDb> {
                 return false;
             }
         },
+        groupRuleTombstones() {
+            try {
+                const tombstones: LlmGroupRuleTombstone[] = [];
+                for (const row of db.select().from(llmGroupRuleTombstones)
+                    .orderBy(desc(llmGroupRuleTombstones.deletedAt))
+                    .all()) {
+                    const matcher = parseMatcher(row.matcher);
+                    if (matcher === void 0) continue;
+                    tombstones.push({id: String(row.id), matcher, deletedAt: row.deletedAt});
+                }
+                return tombstones;
+            } catch {
+                return [];
+            }
+        },
+        suppressGroupRule(id) {
+            try {
+                return db.transaction((tx) => {
+                    const existing = tx.select().from(llmGroupRules).where(eq(llmGroupRules.id, id)).get();
+                    if (existing === void 0) return false;
+                    const matcher = parseMatcher(existing.matcher);
+                    // matcher 损坏的行无法按语义屏蔽，但用户既然点了删除就删掉它。
+                    if (matcher !== void 0) {
+                        const values = {id: uuidv7(), deletedAt: Date.now()};
+                        tx.insert(llmGroupRuleTombstones).values({...values, matcher: JSON.stringify(matcher)})
+                            .onConflictDoUpdate({target: llmGroupRuleTombstones.matcher, set: {deletedAt: values.deletedAt}})
+                            .run();
+                    }
+                    tx.delete(llmGroupRules).where(eq(llmGroupRules.id, id)).run();
+                    return true;
+                });
+            } catch {
+                return false;
+            }
+        },
+        unsuppressGroupRule(id) {
+            try {
+                return db.transaction((tx) => {
+                    const existing = tx.select().from(llmGroupRuleTombstones).where(eq(llmGroupRuleTombstones.id, id)).get();
+                    if (existing === void 0) return void 0;
+                    const matcher = parseMatcher(existing.matcher);
+                    tx.delete(llmGroupRuleTombstones).where(eq(llmGroupRuleTombstones.id, id)).run();
+                    return matcher;
+                });
+            } catch {
+                return void 0;
+            }
+        },
         recordTidyRun(run) {
             try {
                 db.insert(llmTidyRuns).values({
@@ -896,6 +978,7 @@ export async function openLearnDb(path: string): Promise<LearnDb> {
                 db.delete(learnedExemptions).run();
                 db.delete(learnedPolicies).run();
                 db.delete(llmGroupRules).run();
+                db.delete(llmGroupRuleTombstones).run();
                 db.delete(llmTidyRuns).run();
                 db.delete(approvalEvents).run();
             } catch {

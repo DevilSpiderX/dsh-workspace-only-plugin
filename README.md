@@ -172,10 +172,12 @@ home 解析逐条对齐宿主 `@deepseek-ai/dsh-home-paths` 的 `resolveDshHome(
 - **LLM 只整理、不裁决**：模型输出只取「哪些调用属于一组」的**分组匹配规则**（工具 + 命令 glob + 目录 glob），数字与裁决字段一律无视、组计数由服务端从真实样本实算——LLM 无法通过虚报数字抬高置信；产物同样过方向锁与 deny 传染（组内有拒绝则整组否决自动通过）；每次整理落 `llm_tidy_runs` 审计（模型、prompt 摘要、结果、应用条数），失败弃用不阻塞门禁；
 - **产物质量闸门**（T45）：模型输出逐组校验——`dir` 是**安全关键维度**，纯通配/空串的组一律丢弃（否则「某目录被放过」会被外推成「任何目录都能放过」，K1 退化成 K2）；`tool` 同样不许纯通配；零样本组（匹配不到任何 K1 精确样本，说明模型编了个不存在的意图）不进库；本轮没再产出的旧组按僵尸规则清理；`directory` 投影先过 `looksLikeDir`，扫描器误报的模式串（`\target\`、`/fire/|"/law/…`）不进 prompt；命令名与 L2 的 K1 **同源**（审批事件在弹窗那一刻就落 `command_name`，历史行为空时回落到收紧的首词推断，猜不出来即空串）；上次整理时刻从 `llm_tidy_runs` 恢复，进程重启后不会立刻白跑一轮；
 - **组规则可见面**（T45）：设置页列出全部组规则（`工具 | 命令 | 目录` + 样本/放行/拒绝计数），可疑的直接删除（Remote `llmGroupRules` / `removeLlmGroupRule(id)`）；此前这层产物完全不可见，只能去翻 `learn.sqlite3`；
+- **用户删除即持久屏蔽（T57）**：删掉的组规则写进 `llm_group_rule_tombstones`（按 matcher 唯一；迁移 `0009_group_rule_tombstones`）；整理时同 matcher 或与它共享真实 K1 样本的组一律跳过、不落库，结果 `detail` 报告 `suppressed N groups`；prompt 另附最近被删组作禁止清单（只是引导，以服务端过滤为准）；系统僵尸清理仍只做纯删除、不写屏蔽，将来可被重新归纳；删除后 `learnService.reload()`，当前进程的 L2 组先验缓存立即生效。屏蔽只减少组先验，不放宽也不改变 deny/敏感/白名单；同一批样本仍可能凭 K1 精确统计达到自动通过；
+- **已删除的组规则二级页面与恢复（T57）**：设置主页「整理产物」只多一个「已删除的组规则（N）」入口，列表收进设置分区内部切换出的二级页面（`WorkspaceOnlyDeletedGroups`，有「返回设置」，不是弹窗/新导航项/独立路由，刷新后回设置主页），独立设置分区与插件详情页 Settings tab 两个入口共用。每条显示 `工具 | 命令 | 目录` 与删除时间，可点「恢复」：解除该条屏蔽并按**当前真实 K1 样本**实算计数、立即重建组规则（无匹配样本时只解除屏蔽并如实提示；已有同 matcher 行不重复插入、不改其计数）。Remote `llmGroupRuleTombstones()` / `restoreLlmGroupRule(id)`；升级前已删的组没有记录可追溯，需再删一次才受保护；
 - **自动整理时机**：新审批事件 ≥ 20 条或距上次整理 ≥ 24 小时自动触发（异步防抖），也可「立即整理」手动触发；上次整理时刻取自 `llm_tidy_runs` 审计表，重启不会归零重跑；
 - **结果文案**：面板只显示可读中文（`整理完成：写入 N 组` / `整理完成：暂无审批样本` / `已跳过：大模型整理开关关闭` / `失败：没有可用模型` / `整理失败：<原因>`），宿主的原始状态词不出现在界面上；切换开关或模型会清掉上一次的结果快照（旧文案是**上一次执行时**的状态，留着会与当前设置矛盾）；
 - **库就绪**：整理服务拿的是学习库的**取值函数**（不是装配时的对象快照）+ `ready` 信号——`learn.sqlite3` 是异步打开的，等就绪再读；库真的打不开时结果文案会带具体原因（`db unavailable: migration failed: …` / `sqlite open failed: …`），不再是笼统的 `db unavailable`；
-- **重置学习数据**：二次确认后清空全部学习数据（命中事件、形态豁免、意图策略、组规则、审批事件）重新开始学习；等库就绪再执行，按钮会如实回报「已重置 / 重置失败」；
+- **重置学习数据**：二次确认后清空全部学习数据（命中事件、形态豁免、意图策略、组规则、已删除组规则的屏蔽记录、审批事件）重新开始学习；等库就绪再执行，按钮会如实回报「已重置 / 重置失败」；
 - **隐私提示**：整理时只把工具名、命令名、目标目录、判决发往所选模型，不含参数与文件内容。
 
 ### 审批事件记录（learn.sqlite3）
@@ -184,11 +186,13 @@ home 解析逐条对齐宿主 `@deepseek-ai/dsh-home-paths` 的 `resolveDshHome(
 
 **T47 起一行自证误判**：`0005_approval_diagnostics` 给每行补 12 个诊断列——`token`（当真为路径的那个词）、`shape_sig`（五段形态签名）、`hit_reason`（`outside`/`sensitive`）、`hit_rule`（判定分支：`outside-absolute`/`outside-escape`/`outside-home`/`outside-relative`/`outside-symlink`/`outside-pattern`/`outside-generic`/`sensitive-name`）、`scan_source`（`ast`/`lexical`/`tool-arg`/`search-pattern`/`generic`）、`gate_layers`（十道判定的快照）、`tool_args`（脱敏留痕的入参）、`root`（会话工作目录）、`dialect`（`pwsh`/`bash`）、`env_snapshot`（插件版本/schema 版本/规则集/node/平台/语法源）、`deny_cause`、`code`。定位误判不必再翻会话日志、不必 join 别的表、也不必复现：`node scripts/explain-approval.ts --db <learn.sqlite3> --last [--match <text>]`（或 `--id <uuid>`）用**当前**扫描器重放该行的 `tool_args`/`root`/`dialect`，对照记录值给出 `expected`（`allow`/`ask`）与 `misjudged`，并说明原因；`--format json` 可直接喂脚本（脚本直读 `src/`，在仓库工作区内运行，与其它 `scripts/verify-*.ts` 同一约定；只读打开库、不跑迁移、不写库）。`hit_rule` 要配合 `env_snapshot.ruleset`（即 `SCANNER_RULESET`，判定语义一改就 bump）才能分清「当时为什么这么判」与「现在还是不是这样判」。
 
-schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down SQL 成对文件 + `_migrations` 历史表，启动时自动应用）：结构变更留痕可回查，破坏性变更直接写在迁移里（数据可丢弃、不做兼容迁移）。当前表：`hit_events`（形态命中）、`learned_exemptions`（L1 形态豁免）、`approval_events`（审批事件）、`learned_policies`（L2 意图策略，四层特征键）、`llm_group_rules`（LLM 整理产出的组规则）、`llm_tidy_runs`（LLM 整理审计）、`second_opinion_events`（T48 二次审批审计，见下一节）。`0004_tidy_command_name` 是**破坏性迁移**：给 `approval_events` 加 `command_name`，并 DROP 重建 `llm_group_rules` 清掉 T45 之前的 19 条垃圾组（历史可在 `llm_tidy_runs.output_json` 追溯）。
+schema 演进走 **Flyway 式版本化迁移**（`migrations/` 目录的 up/down SQL 成对文件 + `_migrations` 历史表，启动时自动应用）：结构变更留痕可回查，破坏性变更直接写在迁移里（数据可丢弃、不做兼容迁移）。当前表：`hit_events`（形态命中）、`learned_exemptions`（L1 形态豁免）、`approval_events`（审批事件）、`learned_policies`（L2 意图策略，四层特征键）、`llm_group_rules`（LLM 整理产出的组规则）、`llm_group_rule_tombstones`（T57 用户主动删除的组规则屏蔽记录）、`llm_tidy_runs`（LLM 整理审计）、`second_opinion_events`（T48 二次审批审计，见下一节）。`0004_tidy_command_name` 是**破坏性迁移**：给 `approval_events` 加 `command_name`，并 DROP 重建 `llm_group_rules` 清掉 T45 之前的 19 条垃圾组（历史可在 `llm_tidy_runs.output_json` 追溯）。
 
 `0005_approval_diagnostics` 是**纯加列**迁移（12 个可空诊断列 + 2 个索引），down 把列全部 DROP 回去——老库升级后历史行读到的诊断列是空串（`row.X ?? ""`），据此可区分「T47 之前记的」与「T47 之后记的」。
 
 `0006_second_opinion` 是**纯建表**迁移（`second_opinion_events` + 3 个索引），down 直接 DROP 该表。它只存审计副本（提示词与模型返回），撤销不影响门禁语义——没有它时二次审批照常工作，只是失去事后定位能力。
+
+`0009_group_rule_tombstones` 是**纯建表**迁移（`llm_group_rule_tombstones`：`id` / `matcher`（唯一）/ `deleted_at` + `deleted_at` 索引），down 直接 DROP 该表。它只记录用户主动删除过的组 matcher，不参与门禁判定；升级前的历史删除没有记录，故不迁移旧数据。`resetLearnData` 会清空它，`learnRetentionDays` 压实与 `0007`/`0008` 这类派生清理迁移都不清它。
 
 `0007_reset_derived_learning` / `0008_reset_derived_learning` 分别清空规则集 `t48` / `t49` 切换前的 `learned_exemptions` / `learned_policies` / `llm_group_rules`（审计表 `approval_events` / `hit_events` / `llm_tidy_runs` / `second_opinion_events` 保留，不改 verdict）；down 为 no-op，被清空的派生学习无法恢复。LLM 整理只使用当前 `ruleset` 的审批样本，且组规则 `dir` 拒绝文件系统根；L2 自动通过也拒绝根目录/非绝对/含模式字符的 `dir`（`isPlausiblePolicyDir`）。
 
@@ -345,7 +349,7 @@ pnpm install && pnpm build        # 类型检查（tsc --noEmit，strict）+ 构
 pnpm test                         # 单点测试（node:test，tests/*.test.ts，函数级；单跑一个：--test-name-pattern="<名字>"）
 node scripts/verify-scanner.ts   # 词法扫描用例（POSIX + Windows，含误报对照、语法层改善/回归组）
 node scripts/verify-allow-command.ts  # /wo-allow 目录解析用例（家目录展开、绝对路径判定、归一化）
-node scripts/verify-learn.ts     # 无感学习层用例（判决分类、形态签名、归纳回撤、L2 意图自动通过、LLM 组规则、可选服务经 ctx.get 的源码看守、fail-safe 降级）
+node scripts/verify-learn.ts     # 无感学习层用例（判决分类、形态签名、归纳回撤、L2 意图自动通过、LLM 组规则与 T57 屏蔽/恢复、可选服务经 ctx.get 的源码看守、fail-safe 降级）
 node scripts/verify-session-cleanup.ts  # 孤儿会话白名单目录清理用例（已知 id 集合、宽限期、fail-safe）
 node scripts/check-compat.ts     # 对本机 dsh 安装做契约自检（`--root <node_modules 目录>` 可核对未安装的 dsh）
 ```

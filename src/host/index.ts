@@ -24,7 +24,7 @@ import type {PathEntry, SensitiveConfig, SensitiveHit} from "./scanner.ts";
 import {PATH_RULE} from "./scanner.ts";
 import {buildEnvSnapshot, buildGateLayers, sanitizeArgsForAudit} from "./approval-audit.ts";
 import {createLearnService, isLearnable, type PolicyInput} from "./learn.ts";
-import {createLlmTidyService, commandNameOf} from "./llm-tidy.ts";
+import {createLlmTidyService, commandNameOf, restoreSuppressedGroup} from "./llm-tidy.ts";
 import {createTidyBridge} from "./llm-bridge.ts";
 import {isGuaranteedEscalationPrompt, type SandboxPolicyLike} from "./escalation-gate.ts";
 import {createSecondOpinionService, stableArgsFingerprint} from "./second-opinion.ts";
@@ -1364,7 +1364,7 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         searchApprovals: (query, limit) => ({
             events: learnService.db.searchApprovals(String(query), typeof limit === "number" && Number.isFinite(limit) ? limit : 50)
         }),
-        // T39：设置页「重置学习数据」——清空六表重新开始学习。
+        // T39：设置页「重置学习数据」——清空全部学习表（T57 起含已删除组规则的屏蔽记录）。
         resetLearnData: () => learnService.resetLearnData().then((reset) => ({reset})),
         learnedPolicies: () => ({policies: learnService.db.policies()}),
         removeLearnedPolicy: (featureKey) => ({removed: learnService.removePolicy(String(featureKey))}),
@@ -1374,11 +1374,24 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
             runs: learnService.db.tidyRuns(typeof limit === "number" && Number.isFinite(limit) ? Math.max(1, Math.trunc(limit)) : 20)
         }),
         // T45：组规则可见面（整理产物此前完全不可见，用户只能翻 sqlite）。
+        // T57：用户删除写持久屏蔽并刷新缓存；自动僵尸清理走 db.removeGroupRule，不写屏蔽。
         llmGroupRules: () => ({rules: learnService.db.groupRules()}),
-        removeLlmGroupRule: (id) => ({
-            removed: learnService.db.removeGroupRule(String(id)),
-            rules: learnService.db.groupRules()
-        }),
+        removeLlmGroupRule: (id) => {
+            const removed = learnService.db.suppressGroupRule(String(id));
+            // 已删组必须立即退出当前进程的 L2 组先验缓存（reload 重读 policies + groups）。
+            if (removed) learnService.reload();
+            return {removed, rules: learnService.db.groupRules()};
+        },
+        llmGroupRuleTombstones: () => ({tombstones: learnService.db.groupRuleTombstones()}),
+        restoreLlmGroupRule: (id) => {
+            const restored = restoreSuppressedGroup(learnService.db, String(id));
+            if (restored.restored) learnService.reload();
+            return {
+                ...restored,
+                rules: learnService.db.groupRules(),
+                tombstones: learnService.db.groupRuleTombstones()
+            };
+        },
         // T48：二次审批审计（每次 agent 调用一行：提示词原文、模型返回、判定、耗时、异常）。
         // 只读、只给开发者定位误判；不参与任何判定。
         secondOpinionEvents: (limit) => ({

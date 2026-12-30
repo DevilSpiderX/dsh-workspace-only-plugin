@@ -99,27 +99,31 @@ const ARGS = {path: "C:\\outside\\report.csv"};
     raw.close();
     const expected = ["id", "at", "session_id", "root_id", "tool", "tool_args", "deny_cause", "deny_code", "reason", "sensitive", "switch_on", "status", "verdict", "model", "prompt_system", "prompt_user", "prompt_digest", "output", "reasoning", "token_id", "ms", "error"];
     check("second_opinion_events has every audited column", expected.every((name) => columns.includes(name)), JSON.stringify(columns));
-    // 回滚：先撤 0008/0007（派生清理，no-op），再 0006 删表，up 加回。
+    // 回滚：先撤 0009（T57 屏蔽表）、0008/0007（派生清理，no-op），再 0006 删表，up 加回。
     // 与 verify-learn 对 0005 的看守同款。
     const migrator = new Migrator({driver: "sqlite", database: path, directory: join(ROOT, "migrations"), table: "_migrations"});
     await migrator.connect();
-    const down = await migrator.down({step: 3});
+    const down = await migrator.down({step: 4});
     await migrator.disconnect();
-    const tableExists = (): boolean => {
+    const tableExists = (name: string): boolean => {
         const probe = new DatabaseSync(path, {readOnly: true});
         try {
-            const row = probe.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'second_opinion_events'").get() as {n: number};
+            const row = probe.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) as {n: number};
             return row.n === 1;
         } finally {
             probe.close();
         }
     };
-    check("0006 down drops the audit table", down === 3 && !tableExists());
+    const auditTable = (): boolean => tableExists("second_opinion_events");
+    const tombstoneTable = (): boolean => tableExists("llm_group_rule_tombstones");
+    check("0006 down drops the audit table", down === 4 && !auditTable());
+    check("0009 down drops the group-rule tombstone table (T57)", !tombstoneTable());
     const up = new Migrator({driver: "sqlite", database: path, directory: join(ROOT, "migrations"), table: "_migrations"});
     await up.connect();
     await up.up();
     await up.disconnect();
-    check("0006 up restores the audit table", tableExists());
+    check("0006 up restores the audit table", auditTable());
+    check("0009 up restores the group-rule tombstone table (T57)", tombstoneTable());
     db.close();
 }
 

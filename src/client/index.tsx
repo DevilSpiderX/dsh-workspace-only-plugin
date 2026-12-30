@@ -143,6 +143,8 @@ function apply(ctx: ClientContext): void {
         resetLearnData: () => controller.resetLearnData(),
         runLlmTidy: () => controller.runLlmTidy(),
         removeLlmGroupRule: (id: string) => controller.removeLlmGroupRule(id),
+        restoreLlmGroupRule: (id: string) => controller.restoreLlmGroupRule(id),
+        refreshGroupRuleTombstones: () => controller.refreshGroupRuleTombstones(),
         modelCatalog
     });
     ctx.effect(() => ctx.locale.register("settings.workspaceOnly", {
