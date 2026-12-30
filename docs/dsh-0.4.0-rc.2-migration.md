@@ -181,7 +181,7 @@ README/AGENTS 中写明。
 | Gateway 一元 RPC | `ClientConnectionRpc.call(channel, endpoint, payload, signal?)` 签名未变；Gateway 仍要求 payload 恰好是 `{args: plain object}`，endpoint 仍拆 `namespace/method`；结果仍为 `{ok,value}` 信封 | 不改；管理 RPC 仍走 `connection.rpc.call("/api", "workspaceOnly/<m>", {args})` |
 | settings Remote | `settings.describe()` 返回 `{writable, hasDocument, namespaces}`；`settings.mutate(ns, ops, expectedRevision?)` 仍存在并返回 `SettingsNamespaceView`（`ns`/`revision`/`value`） | 不改；`settings-store.ts` 字段读取仍匹配 |
 | `remote.models.catalog()` | `packages/api/settings-controller/src/models.ts` 仍返回 `{default, routableProviders, groups, failures}`，多出的 `auxiliarySlots`/`auxiliaryAutomatic` 被解析器忽略；efforts 仍 `{id,name,description?}` | 不改；`model-catalog.ts` 兼容 `{ok,value}` 包裹 |
-| 客户端槽位 | `packages/client/ui-conversation/src/client/contract/slots.ts` + `apply.ts` 仍声明 `conversation.composer`（chain）、`conversation.input.left`（list）、`conversation.view`（list）、`conversation.session.header.actions`（list）；`ui-settings-general` 仍声明 `settings.section`（root list）；注册选项 `name/id/order/locale/label/inject` 形状未变 | 5 个槽位都不改 |
+| 客户端槽位 | `packages/client/ui-conversation/src/client/contract/slots.ts` + `apply.ts` 仍声明 `conversation.composer`（chain）、`conversation.input.left`（list）、`conversation.view`（list）、`conversation.session.header.actions`（list）；`ui-settings-general` 仍声明 `settings.section`（root list）；注册选项 `name/id/order/locale/label/inject` 形状未变 | T55 时这 5 个槽位都不改；T56 另加 `plugins.bundle.settings`（见文末） |
 | pending 交互 | `ui-session` 的 `SessionPendingInteractionBase` 仍只有 `key/kind/sessionId`；`registerPendingInteraction(precedence)` 仍返回 publisher；`publish` 仍查重 `key`；`ui-conversation`/`ui-approval`/`ui-user-questions` 仍按 `instanceof PendingApproval/PendingQuestion` 选举；`ui-workspace/tree.ts` 的 `visiblePendingKind` 仍接受 `approval`/`plan-review`/`question` | 插件的三键卡、影子黄点、每 session 单席位不冲突，不改 |
 | `uiWorkspace.openSession` / `sessions.subagentAddress` | `navigation.ts` 仍是 `openSession(target: SessionId｜SubagentAddress): void`；`ISessions.subagentAddress(id)` 仍在；`SubagentAddress` 仍有 `parentSessionId/childSessionId/mode`；`SessionSummary` 仍有 `parentId`、`displayTitle` | 不改；派发地址仍按列表行 `parentId` 拼，`subagentAddress` 优先精确化 |
 | client manifest / module table | `parseDshClient` 仍只要求 `platform`（可带 `inject`/`external`/`immediately`），`manifestVersion` 在包 manifest 类型里仍是可选；`PLATFORM_MODULES` 仍登记 `react`、`react/jsx-runtime`、`@deepseek-ai/dsh-client-ui-primitives`；vite external 列表未变 | 不改 |
@@ -256,3 +256,11 @@ node scripts/check-compat.ts               # 22/22（旧的已安装 0.3.0-rc.4�
 - 支持范围从 0.2.2-rc.x 收紧到 0.3.0-rc.1+（由 session-store 的真实依赖决定），
   README 旧表述已更正；如仍需支持 0.2.x，需要为记录通道做动态 import 回退并
   重新验证全部契约，非本次范围。
+
+## 后续（T56）：插件详情页设置槽位
+
+- 0.4.0-rc.2 的插件详情页有 Settings tab；`plugins.bundle.settings` 是 `kind: list / scope: root` 的槽位，owner props 为 `PluginDetailProps { subject: PluginsSubject }`，在 bundle 页 Settings tab 中位于插件自有配置之后、「包含的组件」行之前（`packages/client/ui-plugin-manager/src/client/PluginManagerPage.tsx`）。官方 `ui-settings-models` 的 `PluginModels` 是现成范例：`subject.kind === 'bundle'` 时按 `subject.pkg.name` 过滤，否则返回 `null`。
+- 现有 `settings.section` 不会自动出现在这个 bundle 页：`bundleSections(pkg)` 在 `ledger.bundles.has(pkg.name)` 或 `rowModules.has(pkg.name)` 时直接返回空数组；本 bundle 的 row `workspace_only` 的 `moduleName` 等于 package name，所以被排除。
+- 改动：新增 `src/client/plugin-settings.ts`（`isOwnPluginBundleSubject` 纯函数）与 `src/client/WorkspaceOnlyPluginSettings.tsx`（按 subject 过滤后委托 `WorkspaceOnlySection`）；`src/client/index.tsx` 保留全局 `settings.section` 注册，并新增 `ctx.slots.inject("plugins.bundle.settings", ...)`，复用同一 `injected` 工厂、`controller.store` 与 `load`/`select`。不改 Config、RPC、存储格式、版本号，不注册 `plugins.bundle.config`。
+- 兼容：0.3.0-rc.1 没有该槽位，其 `ui-renderer` 的 `ctx.slots.inject` 在槽位未声明时只等待、不抛错；旧宿主上注册保持 inert，全局设置页照常。
+- 验证：`pnpm build` 通过、`pnpm test` 213/213（新增 `tests/plugin-settings.test.ts` 5 项）、`verify-plugin-settings-slot` 14/14；`check-compat` 0.4.0-rc.2 探针 24/24（新增探测 19，0.4 才强制要求该槽位），0.3.0-rc.1 探针 22/22（打印旧宿主 note）；既有 verify 全绿（scanner 326、allow 38、learn 98、session-cleanup 14、second-opinion 42、remote-service 65、escalation-gate 19）。未安装本机 profile，实际页面由用户更新已安装插件后确认。
