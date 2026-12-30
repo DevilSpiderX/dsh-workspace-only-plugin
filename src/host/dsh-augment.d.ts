@@ -19,6 +19,13 @@ export interface PreExecuteCall {
     readonly agent?: ApprovalRequestEvent["agent"] | undefined;
     readonly callId?: ApprovalRequestEvent["callId"] | undefined;
     readonly signal?: AbortSignal | undefined;
+    /**
+     * 0.4.0-rc.2：PTC 嵌套调用携带的外层执行引用。`parent.token` 是执行令牌，
+     * 传进 `sandboxPolicy.resolve({parent})` 后，外层已批准的升权会被继承到
+     * 本次调用；插件的「官方必弹窗才跳过」判定必须按这个有效模式算。
+     * 0.3 及更早没有该字段（undefined），行为不变。
+     */
+    readonly parent?: {readonly token?: unknown} | undefined;
 }
 
 /**

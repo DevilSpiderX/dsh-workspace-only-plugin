@@ -26,6 +26,7 @@ import {buildEnvSnapshot, buildGateLayers, sanitizeArgsForAudit} from "./approva
 import {createLearnService, isLearnable, type PolicyInput} from "./learn.ts";
 import {createLlmTidyService, commandNameOf} from "./llm-tidy.ts";
 import {createTidyBridge} from "./llm-bridge.ts";
+import {isGuaranteedEscalationPrompt, type SandboxPolicyLike} from "./escalation-gate.ts";
 import {createSecondOpinionService, stableArgsFingerprint} from "./second-opinion.ts";
 import type {SecondOpinionService} from "./second-opinion.ts";
 import {createSecondOpinionTool, SECOND_OPINION_TOOL} from "./second-opinion-tool.ts";
@@ -56,7 +57,8 @@ import type {Session} from "@deepseek-ai/dsh-session";
  * 拒绝"），经 `ctx.userQuestions` 发出 —— 即 DSH 路由给权限插件的通道 —— 回退是官方
  * 的 `approval/request` waterfall，派发时不带 `ApprovalService` 的 `never` 策略短路，
  * 因此 Full access 会话同样会弹窗。携带沙箱升级请求的调用仅当官方升级流程保证会
- * 弹出自己的用户确认时才跳过门禁 —— 即请求的模式严格宽于会话当前模式（任务 T1）。
+ * 弹出自己的用户确认时才跳过门禁 —— 即请求的模式严格宽于本次调用的有效模式
+ *（0.4 起含 PTC 父级继承的升级，任务 T1/T55）。
  * 重复或畸形请求在 `approveEscalation` 处零弹窗通过（`if (mode === effectiveMode) return`），
  * 因此这些调用仍要走本门禁而不是静默执行。
  *
@@ -223,19 +225,6 @@ function readVolatile(value: unknown): unknown {
         : value;
 }
 
-// `@deepseek-ai/dsh-sandbox` 的升权语义，此处内联（本插件不依赖该包；
-// scripts/check-compat.mjs 探测 11 会对照真实安装重新核实这些形状）：
-// - `ESCALATION_TARGETS` —— 升权目标模式的闭合 schema 枚举；
-// - `WIDER_MODES` —— 执行时检查的严格更宽阶梯；
-// - `approveEscalation`：`if (mode === effectiveMode) return effectiveMode;`
-//   重复请求零弹窗返回当前模式，只有严格更宽的才会弹出审批对话框。
-const ESCALATION_TARGETS: ReadonlySet<string> = new Set(["workspace-write", "danger-full-access"]);
-const WIDER_MODES: Readonly<Record<string, readonly string[]>> = {
-    "read-only": ["workspace-write", "danger-full-access"],
-    "workspace-write": ["danger-full-access"]
-};
-const STANDING_MODES: ReadonlySet<string> = new Set(["read-only", "workspace-write", "danger-full-access"]);
-
 /**
  * 会话当前的工作区根（0.3.0-rc.1 语义）。
  *
@@ -259,40 +248,6 @@ function workspaceRootOf(ctx: Context, session: Session | undefined): string | u
         // 服务异常按缺席处理，回落 header。
     }
     return session.header?.cwd;
-}
-
-/**
- * 会话当前的沙箱模式，经 `ctx.sandboxPolicy.resolve({ session })` 获取
- * （与执行强制时调用的是同一个接口）。策略服务缺席或抛错时返回 `undefined` ——
- * 决策 D1：不确定时绝不跳过。
- */
-function standingModeOf(ctx: Context, session: Session | undefined): string | undefined {
-    try {
-        // sandboxPolicy 是注入服务，类型在未钉进 devDeps 的包里，按最小形状收窄。
-        const policy = ctx.get("sandboxPolicy") as {resolve?: (input: {session?: Session}) => {mode?: unknown} | undefined} | undefined;
-        if (policy === void 0 || typeof policy.resolve !== "function") return void 0;
-        const mode = policy.resolve(session === void 0 ? {} : {session})?.mode;
-        return typeof mode === "string" && STANDING_MODES.has(mode) ? mode : void 0;
-    } catch {
-        return void 0;
-    }
-}
-
-/**
- * 仅当官方升级流程保证会为这次调用弹出自己的用户确认时返回 true，即跳过本门禁
- * 不会丢失一次人工决策：有效的升权配对（`sandbox_permissions` 在闭合目标枚举内 +
- * 非空 `justification`）且目标严格宽于会话当前模式。重复（相等）与更窄的请求在
- * 上游绝不弹窗 —— `approveEscalation` 不经审批直接返回当前模式或抛错 —— 因此它们
- * 必须走本门禁（任务 T1）。
- */
-function isGuaranteedEscalationPrompt(ctx: Context, session: Session | undefined, args: Record<string, unknown>): boolean {
-    const requested = args.sandbox_permissions;
-    if (typeof requested !== "string" || !ESCALATION_TARGETS.has(requested)) return false;
-    const justification = args.justification;
-    if (typeof justification !== "string" || justification.trim() === "") return false;
-    const standing = standingModeOf(ctx, session);
-    if (standing === void 0) return false;
-    return (WIDER_MODES[standing] ?? []).includes(requested);
 }
 
 /** 供设置表面展示的最近 ask 目录（仅显示元数据）。 */
@@ -929,9 +884,18 @@ export function apply(ctx: Context, config: PluginConfigInput = {}): void {
         // 平台临时目录豁免。不弹任何提问。
         const denied = entries.map((entry) => denyMatch(entry.path, denyList())).find((rule) => rule !== void 0);
         if (denied !== void 0) return {kind: "deny", reason: `[workspace-only] denied by deny rule: \`${denied}\``, info: {name: exec.name, code: "workspace-only/deny-rule"}};
-        // 任务 T1：仅当官方升级弹窗有保证时才跳过。重复请求（`sandbox_permissions`
-        // 与当前模式相等）在上游是零弹窗放行，因此这里绝不能跳过。
-        if (isGuaranteedEscalationPrompt(ctx, session, args)) return next();
+        // 任务 T1：仅当官方升级弹窗有保证时才跳过。0.4.0-rc.2 起「当前模式」必须是
+        // 本次调用的有效模式（含 exec.parent.token 继承的外层升级）——与平台
+        // `approveEscalation` / `sandboxPolicy.resolve` 同一口径；只按会话 standing
+        // 比较会在嵌套调用里把「不宽于继承后模式」的请求误当「官方必弹窗」而漏过门禁。
+        let sandboxPolicy: SandboxPolicyLike | undefined;
+        try {
+            sandboxPolicy = ctx.get("sandboxPolicy") as SandboxPolicyLike | undefined;
+        } catch {
+            // 服务读取失败按「缺席」处理 → isGuaranteedEscalationPrompt 返回 false，照走门禁。
+            sandboxPolicy = void 0;
+        }
+        if (isGuaranteedEscalationPrompt(sandboxPolicy, session, args, exec.parent?.token)) return next();
         // 任务 D：会话档位在开放轮次内重新落盘。档位只过滤工作区外维度：
         // `outside-write`（完全放开）放行所有工作区外读写，`outside-read`（工作区外只读）
         // 放行纯读取工具的工作区外读。敏感文件询问（任务 T4）在所有档位都会触发 ——
